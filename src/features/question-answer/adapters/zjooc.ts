@@ -1,36 +1,35 @@
-import { assessmentSceneFromUrl } from '../../../platform/assessment-routes';
+import { assessmentDocumentContext, ZJOOC_QUESTION_SELECTOR } from '../../../platform/assessment-document';
 import { getDocumentPlatform } from '../../../shared/sites';
 import { isZjoocReviewDocument } from '../../../platform/zjooc-review';
 import { judgementMeaning } from '../../local-question-bank/semantic';
+import type { BankEntry } from '../../answer-exchange/types';
+import { normalizeAnswer } from '../normalize';
 import type { QuestionKind } from '../types';
 import { isPageVisible, normalizeText, questionText, signature, visible, type ChoiceControl, type PageInspection, type QuestionEntry } from './chaoxing';
 
 /** DOM-based adapter: no private API, Vue internals, credentials or submit controls. */
-export const ZJOOC_QUESTION_SELECTOR = '[data-question-id],.question-item,.questiono-item,.subject-item,.exam-question';
+export { ZJOOC_QUESTION_SELECTOR };
 const documents = new WeakMap<Document, string>();
 const papers = new WeakMap<Element, string>();
 const STEM_SELECTOR = '[data-question-stem],.question-stem,.question-title,.subject-title,.topic-title';
+const NON_TEXT_MEDIA = 'img,svg,canvas,video,audio,iframe,object,embed,math,mjx-container';
 
-function assessmentContext(win: Window): { scene?: 'exam' | 'homework'; href: string; documents: Document[] } {
-  const documents = [win.document];
-  let current = win;
-  let scene = assessmentSceneFromUrl(win.document.URL);
-  let href = win.document.URL;
-  for (let depth = 0; depth < 3; depth++) {
-    try {
-      const parent = current.parent;
-      if (parent === current || getDocumentPlatform(parent)?.id !== 'zjooc') break;
-      // Reading parent.document is a same-origin probe, not an arbitrary frame traversal.
-      const parentDocument = parent.document;
-      documents.push(parentDocument);
-      if (!scene) {
-        const inherited = assessmentSceneFromUrl(parentDocument.URL);
-        if (inherited) { scene = inherited; href = parentDocument.URL; }
-      }
-      current = parent;
-    } catch { break; }
-  }
-  return { scene, href, documents };
+/** Element UI exposes its controlled state through agreeing ARIA and selection markers. */
+function componentState(element: HTMLElement, input?: HTMLInputElement): ChoiceControl['readState'] {
+  if (!element.matches('label.el-radio,label.el-checkbox')
+    || !input?.matches('.el-radio__original[aria-hidden="true"],.el-checkbox__original[aria-hidden="true"]')) return undefined;
+  return () => {
+    const marker = element.querySelector('.el-radio__input,.el-checkbox__input');
+    const aria = [element, marker].flatMap(node => node?.hasAttribute('aria-checked') ? [node.getAttribute('aria-checked')] : []);
+    const outer = element.classList.contains('is-checked');
+    const inner = marker?.classList.contains('is-checked');
+    const selected = aria.length > 0 && aria.every(value => value === 'true');
+    // This template omits aria-checked on unselected labels instead of writing "false".
+    const unselected = !aria.length || aria.every(value => value === 'false');
+    return { selected, ready: Boolean(marker) && (selected && outer && inner === true || unselected && !outer && inner === false),
+      // Include the native mirror too: an edit during a model request must invalidate a later write.
+      version: JSON.stringify([aria, outer, inner, input.checked]) };
+  };
 }
 
 function choicesFor(root: HTMLElement, images: string[]): ChoiceControl[] {
@@ -47,7 +46,8 @@ function choicesFor(root: HTMLElement, images: string[]): ChoiceControl[] {
     const prefix = /^\s*([A-Z])[.．、:：)）]\s*/.exec(raw);
     const label = prefix?.[1] ?? String.fromCharCode(65 + index);
     const text = normalizeText(raw.replace(/^\s*[A-Z][.．、:：)）]\s*/, ''));
-    return { element, input, state: element, option: { id: `option-${index + 1}`, label, text } };
+    const readState = componentState(element, input);
+    return { element, input, state: element, option: { id: `option-${index + 1}`, label, text }, ...(readState ? { readState } : {}) };
   });
 }
 
@@ -103,11 +103,91 @@ function entryFor(root: HTMLElement, index: number, complete: boolean): Question
   };
 }
 
+export function findZjoocReviewedPaper(doc: Document): Element | undefined {
+  if (!doc.defaultView || getDocumentPlatform(doc.defaultView)?.id !== 'zjooc') return;
+  const shell = [...doc.querySelectorAll('main.common_look')].find(visible);
+  if (!shell || (!shell.querySelector('.common_test_score') && !isZjoocReviewDocument(doc))) return;
+  const submit = [...doc.querySelectorAll('button,a,[role="button"],input[type="submit"],input[type="button"]')].some(control =>
+    (control.matches('[type="submit"],[data-native-action="submit"]')
+      || /^(?:提交(?:试卷|答案|作业)?|交卷)$/.test(normalizeText(control.textContent || control.getAttribute('value') || ''))) && visible(control));
+  return submit ? undefined : shell;
+}
+
+function reviewedValue(root: Element, selector: string, prefix: RegExp): string {
+  const label = root.querySelector(selector);
+  return normalizeText(label?.textContent ?? '').replace(prefix, '').trim()
+    || normalizeText(label?.nextElementSibling?.textContent ?? '');
+}
+
+function points(text: string): number {
+  const match = /^(?:满分\s*[:：]?\s*)?(\d+(?:\.\d+)?)\s*分?$/.exec(text.trim());
+  return match ? Number(match[1]) : NaN;
+}
+
+export function readZjoocReviewedQuestions(doc: Document): { total: number; entries: BankEntry[] } {
+  const entries: BankEntry[] = [];
+  const paper = findZjoocReviewedPaper(doc);
+  if (!paper) return { total: 0, entries };
+  const roots = [...paper.querySelectorAll<HTMLElement>('.common-question .questiono-item')].filter(visible);
+  for (const [index, root] of roots.entries()) {
+    const groupLabel = root.closest('.common-question')?.previousElementSibling?.textContent ?? '';
+    if (/多选题|多项选择题|不定项选择题|填空题|简答题|问答题/.test(groupLabel)) continue;
+    const maximum = points(root.querySelector('.questiono-header .fr')?.textContent ?? '');
+    const earned = points(reviewedValue(root, '.common_test_score', /^得分\s*[:：]?/));
+    if (!(maximum > 0 && maximum === earned)) continue;
+    const { snapshot: question, choices } = entryFor(root, index, false);
+    if (!question.supported || (question.kind !== 'single' && question.kind !== 'judgement')
+      || choices.length < 2 || (question.kind === 'judgement' && choices.length !== 2)) continue;
+    if (question.images.length || root.querySelector('.questiono-header h6')?.querySelector(NON_TEXT_MEDIA)
+      || choices.some(({ element }) => (element.closest('.common_test_option') ?? element).querySelector(NON_TEXT_MEDIA))) continue;
+    const myAnswer = reviewedValue(root, '.common_test_myanswer', /^我的答案\s*[:：]?/);
+    if (!myAnswer) continue;
+    const normalized = question.kind === 'judgement' ? normalizeAnswer(question, { choices: [myAnswer] })?.choices?.[0] : undefined;
+    const matches = choices.filter(({ input, option }) => input?.getAttribute('value') === myAnswer
+      || option.label === myAnswer || option.text === myAnswer || option.id === normalized);
+    if (matches.length === 1) entries.push({ question, answer: { choices: [matches[0].option.id] } });
+  }
+  return { total: roots.length, entries };
+}
+
+/** Known editable grouped paper: declarations, local ordinals and the terminal control must agree. */
+function editablePaperCensus(doc: Document, entries: QuestionEntry[]): boolean {
+  const shells = [...doc.querySelectorAll('main.common_look')].filter(visible);
+  if (shells.length !== 1 || !entries.length) return false;
+  const shell = shells[0];
+  if (!shell.querySelector('.common_look_title h6.ft18') || !shell.querySelector('.common_look_main')) return false;
+  if ([...shell.querySelectorAll('.el-loading-mask,[aria-busy="true"],.el-pagination,.pagination,.pager,[data-pagination],[rel="next"],[rel="prev"],input[name="pageNum"],input[name="currentPage"]')].some(visible)) return false;
+  if ([...shell.querySelectorAll('button,a,[role="button"]')].some(node => visible(node) && !node.closest('.questiono-item')
+    && /^(?:上一页|下一页|上一题|下一题)$/.test(normalizeText(node.textContent ?? '')))) return false;
+  const nodes = [...shell.querySelectorAll('.questiono-item')];
+  if (nodes.length !== entries.length || nodes.some(node => !visible(node))
+    || entries.some((entry, index) => entry.root !== nodes[index] || !entry.snapshot.supported)) return false;
+  const groups = [...shell.querySelectorAll('.common-question')];
+  if (!groups.length || groups.some(group => !visible(group))) return false;
+  const kinds: Record<string, QuestionKind> = { 单选题: 'single', 多选题: 'multiple', 判断题: 'judgement', 填空题: 'completion', 简答题: 'completion', 问答题: 'completion' };
+  let counted = 0;
+  for (const [index, group] of groups.entries()) {
+    const heading = group.previousElementSibling;
+    const declaration = /^(\d+)\s*[.．、]\s*(单选题|多选题|判断题|填空题|简答题|问答题)\s*[(（]\s*共\s*(\d+)\s*题/.exec(normalizeText(heading?.textContent ?? ''));
+    if (!heading || !visible(heading) || !declaration || Number(declaration[1]) !== index + 1) return false;
+    const items = entries.filter(entry => entry.root.closest('.common-question') === group);
+    if (!items.length || items.length !== Number(declaration[3]) || group.querySelectorAll('.questiono-item').length !== items.length) return false;
+    if (items.some((entry, local) => entry.snapshot.kind !== kinds[declaration[2]]
+      || normalizeText(entry.root.querySelector('.questiono-header > b.fl')?.textContent ?? '').replace(/[.．、]$/, '') !== String(local + 1))) return false;
+    counted += items.length;
+  }
+  if (counted !== entries.length) return false;
+  const terminal = [...shell.querySelectorAll('.common_look_main button,.common_look_main [role="button"]')]
+    .filter(node => visible(node) && !node.closest('.questiono-item,.el-dialog,.el-dialog__wrapper')
+      && /^(?:提交|提交试卷|交卷)$/.test(normalizeText(node.textContent ?? '')));
+  return terminal.length === 1 && Boolean(entries.at(-1)!.root.compareDocumentPosition(terminal[0]) & 4);
+}
+
 export function inspectZjoocQuestionPage(win: Window): PageInspection {
   const doc = win.document;
   let documentKey = documents.get(doc);
   if (!documentKey) { documentKey = `zjooc-document:${win.crypto.randomUUID()}`; documents.set(doc, documentKey); }
-  const context = assessmentContext(win);
+  const context = assessmentDocumentContext(win);
   const reviewPage = isZjoocReviewDocument(doc);
   const scene = getDocumentPlatform(win)?.id === 'zjooc' && isPageVisible(win) ? context.scene ?? (reviewPage ? 'exam' : 'unsupported') : 'unsupported';
   const complete = reviewPage || context.documents.some(current => [...current.querySelectorAll('[data-exam-status],.exam-status,.paper-status')]
@@ -128,7 +208,7 @@ export function inspectZjoocQuestionPage(win: Window): PageInspection {
   if (paper && !paperKey) { paperKey = win.crypto.randomUUID(); papers.set(paper, paperKey); }
   const identifiers = [...doc.querySelectorAll<HTMLInputElement>('input[name="examId"],input[name="paperId"],input[name="testId"]')].map(node => [node.name, node.value]);
   const title = normalizeText(doc.querySelector('.exam-title,.paper-title,main.common_look h6.ft18')?.textContent ?? '');
-  const scopeKey = signature(JSON.stringify([doc.URL, context.href, identifiers, title, paperKey]));
+  const scopeKey = signature(JSON.stringify([doc.URL, context.documents.map(current => current.URL), identifiers, title, paperKey]));
   const groups = [...doc.querySelectorAll('.common-question')].filter(visible);
   const completeReview = reviewPage && groups.length > 0 && groups.every(group => {
     const declared = /共\s*(\d+)\s*题/.exec(group.previousElementSibling?.textContent ?? '');
@@ -137,7 +217,7 @@ export function inspectZjoocQuestionPage(win: Window): PageInspection {
   return { entries, snapshot: {
     documentKey, scopeKey, scene, questions: entries.map(entry => entry.snapshot), complete,
     // DOM count is not proof of the entire paper. Independent exams never use finish.
-    allLoaded: Boolean(completeReview), canSave: false, canSubmit: false,
+    allLoaded: Boolean(completeReview || !complete && editablePaperCensus(doc, entries)), canSave: false, canSubmit: false,
     ...(scene === 'unsupported' ? { reason: '请进入浙学的考试或作业答题页后重新识别。' }
       : !entries.length ? { reason: '未读取到支持的题目结构；请等待题目加载后刷新阅览，仍无结果则需要补充页面适配。' } : {}),
   } };

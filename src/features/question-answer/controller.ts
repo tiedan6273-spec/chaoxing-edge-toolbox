@@ -18,6 +18,9 @@ import type {
 interface Dependencies {
   runtime: AnswerRuntime; isEnabled(): boolean;
   canPreview?(): boolean;
+  canReview?(): boolean;
+  reviewScanAttempts?: number;
+  reviewScanDelayMs?: number;
   getSources(): Promise<AnswerSourcesStatus>;
   saveSource(source: AnswerSourceMode): Promise<void>;
   generate(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void): Promise<AnswerResult>;
@@ -38,6 +41,7 @@ interface Run {
   importSource?: 'import' | 'local-bank';
   kind?: 'answer' | 'review';
   forceReview?: boolean;
+  reviewScanning?: boolean;
   mode?: AnswerMode; ids?: string[]; fresh?: boolean; useResult?: boolean;
 }
 const identity = (target: QuestionTarget) => ({ documentKey: target.documentKey, scopeKey: target.scopeKey, key: target.question.key, fingerprint: target.question.fingerprint });
@@ -47,6 +51,7 @@ const cancelled = () => new DOMException('答题已暂停。', 'AbortError');
 /** The top page owns one serial queue shared by manual actions and chapter learning. */
 export function createQuestionAnswerController(deps: Dependencies): ChapterAnswerController {
   const canPreview = deps.canPreview ?? deps.isEnabled;
+  const canReview = deps.canReview ?? deps.isEnabled;
   let state: QuestionAnswerState = {
     phase: 'idle', running: false, source: null, rows: [], followProgress: true, mode: 'fill', range: 'all',
     message: '打开测验、作业或考试后，点击开始答题。', reviewing: false,
@@ -70,12 +75,12 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     for (const listener of listeners) listener(getState());
   };
   const check = (current: Run) => {
-    if (disposed || run !== current || current.abort.signal.aborted || !deps.isEnabled()) throw cancelled();
+    if (disposed || run !== current || current.abort.signal.aborted || !(current.kind === 'review' ? canReview() : deps.isEnabled())) throw cancelled();
   };
   const updateRow = (id: string, patch: Partial<AnswerRow>) => emit({ rows: state.rows.map(row => row.id === id ? { ...row, ...patch } : row) });
   function invalidateResults(): void {
     reviewCache.clear();
-    emit({ reviewAvailable: false, reviewProgress: undefined, rows: state.rows.map(row => ({ ...row, review: undefined })) });
+    emit({ reviewAvailable: false, reviewProgress: undefined, reviewSummary: undefined, rows: state.rows.map(row => ({ ...row, review: undefined })) });
     results.clear();
     emit({ rows: state.rows.map(row => ({ ...row, resultApplicable: false })) });
   }
@@ -93,7 +98,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
           message: retained?.message ?? (question.supported ? '等待处理' : question.reason || '当前题型暂不支持。'),
           text: retained?.text ?? '', source: retained?.source, tags: retained?.tags,
           resultAnswer: retained?.resultAnswer, resultApplicable: retained?.resultApplicable, currentAnswer: retained?.currentAnswer, readOnly: snapshot.complete || !question.supported,
-          review: snapshot.complete ? undefined : retained?.review });
+          review: retained?.review });
         return id;
       });
       return { id: `${frame.frameId}:${frame.documentId ?? ''}:${snapshot.documentKey}:${snapshot.scopeKey}`,
@@ -120,7 +125,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     if (answerChanged) emit({ reviewAvailable: false, reviewProgress: undefined });
     if (answerChanged && state.completion === 'saved') emit({ completion: 'unconfirmed' });
     updateRow(row.id, { currentAnswer: control.answer, readOnly,
-      review: answerChanged || !control.ready || completed ? undefined : retained?.review,
+      review: answerChanged || !(control.readable ?? control.ready) ? undefined : retained?.review,
       ...(!preservePhase ? { phase: retained?.phase === 'searched' && retained.resultAnswer ? 'searched' : control.hasContent ? (stillFilled ? 'filled' : control.complete ? 'existing' : 'needs-review')
         : !row.target.question.supported ? 'unsupported' : 'pending',
       message: completed ? '平台已完成，本页仅供阅览。' : readOnly ? control.error || '当前题目只可阅览。'
@@ -157,9 +162,11 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
           if (valid() && revision === historyRevision) emit({ history: { available: records.filter(record => !rows[record.index]?.resultAnswer).length, busy: false, message: '记录仅保存在本机；恢复不会填写页面。' } });
         } catch { if (valid() && revision === historyRevision) emit({ history: { available: 0, busy: false, message: '历史读取失败，可重新识别；当前结果仍可导出。' } }); }
       }
-      if (valid()) emit({ message: rows.length ? `已读取当前加载的 ${rows.length} 题，可先阅览再开始答题。` : '未识别到已加载题目，请进入测验或作业后刷新阅览。' });
+      if (valid()) emit({ ...(state.phase === 'error' ? { phase: 'idle' as const } : {}),
+        message: rows.length ? `已读取当前加载的 ${rows.length} 题，可先阅览再开始答题。` : '未识别到已加载题目，请进入测验或作业后刷新阅览。' });
     } catch (error) {
-      if (valid()) emit({ rows: state.rows.map(row => ({ ...row, readOnly: true })), message: error instanceof Error ? error.message : '题目阅览失败，请刷新。' });
+      if (valid()) emit({ phase: 'error', previewStale: Boolean(state.rows.length), rows: state.rows.map(row => ({ ...row, readOnly: true })),
+        message: error instanceof Error ? error.message : '题目阅览失败，请重新识别当前页。' });
     } finally { if (valid()) emit({ previewing: false }); }
   }
   function preview(): void {
@@ -263,10 +270,21 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         if (!answer) throw new Error('导入答案未通过题型与选项核对，未填写。');
         result = { status: 'answer', source: current.importSource ?? 'import', text: JSON.stringify(answer), answer };
       } else {
-        const prepared: PreparedQuestion = target.question.images.length
-          ? (await page(current, target, { action: 'images', ...identity(target) })).prepared!
-          : { question: structuredClone(target.question), images: [], suggestionTitle: '', suggestionOptions: '' };
-        if (!prepared) throw new Error('图片未能完整读取，本题未请求答案。');
+        let prepared: PreparedQuestion;
+        if (target.question.images.length) {
+          try {
+            const response = await page(current, target, { action: 'images', ...identity(target) });
+            if (!response.prepared || response.prepared.images.length !== target.question.images.length) throw new Error('图片未能完整读取。');
+            prepared = response.prepared;
+          } catch (error) {
+            const live = await read(current, target);
+            if (!(searchOnly ? live.readable ?? live.ready : live.ready) || live.version !== before.version) throw error;
+            updateRow(row.id, { phase: 'needs-review', message: error instanceof Error ? error.message : '图片读取失败，请手动核对本题。' });
+            return;
+          }
+        } else {
+          prepared = { question: structuredClone(target.question), images: [], suggestionTitle: '', suggestionOptions: '' };
+        }
         const request = { ...prepared, question: { ...prepared.question } };
         delete request.question.reviewData;
         result = await deps.generate(request, source!, current.abort.signal, text => {
@@ -318,79 +336,98 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
   async function executeReview(current: Run): Promise<void> {
     if (run) throw new Error('当前已有答题任务，请先暂停。');
     if (state.sourceSaving) throw new Error('正在保存答题来源，请稍后继续。');
-    if (!deps.isEnabled()) throw new Error('请先开启批量答题功能。');
+    if (!canReview()) throw new Error('请先启用工具箱和 AI 作答；复检不需要开启自动填写。');
     const review = deps.review;
     if (!review) throw new Error('当前版本尚未接入整卷复检服务。');
     ++previewRevision;
     previewRequested = false;
     run = current;
+    current.reviewScanning = true;
     emit({
       running: true, reviewing: true, previewing: false, followProgress: true, completion: undefined,
       phase: 'scanning', message: '步骤 1/3 · 读取页面答案（本地读取）…', reviewProgress: '步骤 1/3 · 读取页面答案…',
-      reviewError: undefined, rows: state.rows.map(row => ({ ...row, review: undefined })),
+      reviewError: undefined, reviewAvailable: false, reviewSummary: undefined, rows: state.rows.map(row => ({ ...row, review: undefined })),
     });
     try {
       await previewTask;
       check(current);
-      const frames = await deps.runtime.scan(current.abort.signal);
-      check(current);
-      const scope = frames.filter(frame => frame.snapshot.scene !== 'unsupported');
-      if (scope.length !== 1) throw new Error(scope.length ? '当前页面包含多个题目范围，无法进行单一整卷复检。' : '未读取到可复检的整卷题目。');
-      const frame = scope[0];
-      if (!frame.snapshot.allLoaded) {
-        const saveLabel = frame.snapshot.scene === 'chapter-test' ? '保存' : '暂时保存';
-        throw new Error(`尚未核实整卷题量或页面仍有分页，不能发送整卷复检。请先在页面点「${saveLabel}」再刷新阅览。`);
+      let scope: AnswerFrameSnapshot[] = [];
+      let previous = '';
+      // Refresh often installs the extension before the SPA has mounted its paper.
+      // Wait locally for a full census or a stable loaded subset; never retry an AI request.
+      for (let attempt = 0; attempt < (deps.reviewScanAttempts ?? 24); attempt += 1) {
+        check(current);
+        scope = (await deps.runtime.scan(current.abort.signal)).filter(frame => frame.snapshot.scene !== 'unsupported');
+        check(current);
+        const count = scope.reduce((sum, frame) => sum + frame.snapshot.questions.length, 0);
+        const signature = JSON.stringify(scope.map(frame => [frame.frameId, frame.snapshot.documentKey, frame.snapshot.scopeKey, frame.snapshot.questions]));
+        if (count && (scope.every(frame => frame.snapshot.allLoaded) || signature === previous)) break;
+        previous = signature;
+        emit({ reviewProgress: '正在等待页面题目加载…可停止，尚未请求 AI。' });
+        await new Promise<void>((resolve, reject) => {
+          const signal = current.abort.signal;
+          const done = () => { signal.removeEventListener('abort', abort); resolve(); };
+          const timer = setTimeout(done, deps.reviewScanDelayMs ?? 350);
+          const abort = () => { clearTimeout(timer); signal.removeEventListener('abort', abort); reject(cancelled()); };
+          signal.addEventListener('abort', abort, { once: true });
+          if (signal.aborted) abort();
+        });
       }
-      if (frame.snapshot.complete) throw new Error('平台已显示本卷完成，不能再编辑复检；请核对页面状态。');
-      const rows = publishScope([frame]);
-      if (!rows.length) throw new Error('整卷没有可复检题目。');
-      const unsupported = rows.filter(row => !row.target.question.supported);
-      if (unsupported.length) throw new Error(`仍有 ${unsupported.length} 道题不支持复检：第 ${unsupported.map(row => row.target.question.number).join('、')} 题。`);
-      if (rows.some(row => row.target.question.textRecognition?.status === 'pending')) throw new Error('仍有题目文字正在识别，请稍候刷新阅览后再复检。');
+      check(current);
+      const loadedRows = publishScope(scope);
+      if (!loadedRows.length) throw new Error('仍未读取到题目。请确认已进入题目页并等待加载，再点击 AI 复检重试；无需先识别当前页。');
+      if (loadedRows.length > 300) throw new Error('当前加载超过 300 题，请缩小页面范围后重试。');
 
       const sources = await refreshSources();
       check(current);
       if (!sources) throw new Error(state.sourcesError || '无法读取 AI 复检配置。');
-      if (!sources.ai.enabled) throw new Error('AI 作答功能未启用，不能进行整卷复检。');
-      if (!sources.ai.configured || !sources.ai.authorized) throw new Error('尚未配置并授权 AI 接口，不能进行整卷复检。');
-      if (rows.some(row => row.target.question.images.length) && sources.ai.supportsImages !== true) {
-        throw new Error('整卷包含图片题，但当前模型未启用图片输入能力；请先在 API 设置中确认模型能力。');
-      }
+      if (!sources.ai.enabled) throw new Error('AI 作答功能未启用，请在功能设置中开启。');
+      if (!sources.ai.configured || !sources.ai.authorized) throw new Error('尚未配置并授权 AI 接口，请在 API 设置中检查模型与域名授权。');
 
-      emit({ phase: 'running', message: '步骤 1/3 · 本地读取当前答案；随后只发送一次整卷请求。', reviewProgress: `本地读取 0/${rows.length}` });
+      emit({ phase: 'running', message: '步骤 1/3 · 读取当前已加载答案；可读且完整的答案只发送一次复检请求。', reviewProgress: `本地读取 0/${loadedRows.length}` });
       const baseline = new Map<string, ApplicableAnswer>();
-      for (const [index, row] of rows.entries()) {
-        check(current);
-        emit({ reviewProgress: `步骤 1/3 · 本地读取 ${index + 1}/${rows.length}` });
-        const control = await read(current, row.target);
-        updateControl(row, control, true);
-        if (!control.ready) throw new Error(`第 ${row.target.question.number} 题答题控件未就绪：${control.error || '请检查页面。'}`);
-        if (!control.complete || !isCompleteApplicableAnswer(row.target.question, control.answer)) {
-          throw new Error(`仍有题目未完整作答：第 ${row.target.question.number} 题。请完成整卷后重试。`);
-        }
-        baseline.set(row.id, structuredClone(control.answer));
-      }
-
+      const baselineVersions = new Map<string, string>();
+      const rows: AnswerRow[] = [];
+      const skipped: Array<{ number: string; reason: string }> = [];
       const items: QuestionReviewRequest['items'] = [];
-      for (const [index, row] of rows.entries()) {
+      for (const [index, row] of loadedRows.entries()) {
         check(current);
+        const question = row.target.question;
+        let reason = !question.supported ? question.reason || '当前题型暂不支持复检。'
+          : question.textRecognition ? '题目文字尚未完整识别。'
+            : question.images.length && sources.ai.supportsImages !== true ? '当前模型未启用图片输入能力。' : '';
+        emit({ reviewProgress: `步骤 1/3 · 本地读取 ${index + 1}/${loadedRows.length}` });
+        if (reason) { skipped.push({ number: question.number, reason }); continue; }
+        let control: AnswerControlSnapshot | undefined;
         let images: string[] = [];
-        if (row.target.question.images.length) {
-          emit({ reviewProgress: `正在读取图片 ${index + 1}/${rows.length}` });
-          const prepared = (await page(current, row.target, { action: 'images', ...identity(row.target) })).prepared;
-          if (!prepared || prepared.images.length !== row.target.question.images.length) {
-            throw new Error(`第 ${row.target.question.number} 题图片未能完整读取，整卷未发送复检。`);
+        try {
+          control = await read(current, row.target);
+          updateControl(row, control);
+          if (!(control.readable ?? control.ready)) reason = control.error || '答案控件尚未就绪或状态不一致。';
+          else if (!control.complete || !isCompleteApplicableAnswer(question, control.answer)) reason = '未完整作答；填写后可重新复检。';
+          if (!reason && question.images.length) {
+            const prepared = (await page(current, row.target, { action: 'images', ...identity(row.target) })).prepared;
+            if (!prepared || prepared.images.length !== question.images.length) reason = '题目图片未能完整读取。';
+            else images = prepared.images;
           }
-          images = prepared.images;
+        } catch (error) {
+          check(current);
+          reason = error instanceof Error ? error.message : '无法可靠读取本题答案。';
         }
-        const currentAnswer = baseline.get(row.id)!;
+        if (reason || !control) { skipped.push({ number: question.number, reason: reason || '无法读取当前答案。' }); continue; }
+        baseline.set(row.id, structuredClone(control.answer));
+        baselineVersions.set(row.id, control.version);
+        rows.push(row);
         items.push({
-          questionId: `q-${index + 1}`,
-          question: createReviewQuestion(row.target.question),
-          currentAnswer: structuredClone(currentAnswer),
+          questionId: `q-${rows.length}`,
+          question: createReviewQuestion(question),
+          currentAnswer: structuredClone(control.answer),
           images,
         });
       }
+      emit({ reviewSummary: { loaded: loadedRows.length, reviewed: 0, completePaper: scope.length === 1 && scope[0].snapshot.allLoaded, skipped } });
+      if (!rows.length) throw new Error(`当前 ${loadedRows.length} 题均未能复检，未请求 AI。${skipped.slice(0, 3).map(item => `第 ${item.number} 题：${item.reason}`).join(' ')}请处理后再点 AI 复检。`);
+      current.reviewScanning = false;
 
       const request: QuestionReviewRequest = { batchId: crypto.randomUUID(), items };
       const cacheKey = await digest([rows.map(row => [row.id, row.target.question.fingerprint]), items]);
@@ -410,7 +447,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         const control = await read(current, row.target);
         updateControl(row, control, true);
         const before = baseline.get(row.id)!;
-        if (!control.ready || !control.complete || !sameApplicableAnswer(control.answer, before)) {
+        if (!(control.readable ?? control.ready) || !control.complete || control.version !== baselineVersions.get(row.id) || !sameApplicableAnswer(control.answer, before)) {
           throw new Error('复检期间页面答案已变化，整卷结果已丢弃；请确认后重新复检。');
         }
       }
@@ -431,10 +468,9 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
           };
           return { ...row, review: { status: 'uncertain', reason: outcome.reason! } };
         }),
-        phase: 'complete', message: suspect || uncertain
-          ? `AI 整卷复检完成：${suspect} 道答案不一致，${uncertain} 道需人工确认。页面答案未被修改。`
-          : 'AI 整卷复检完成：未发现需要标记的题目。页面答案未被修改。',
-        reviewProgress: `已复检 ${rows.length} 题 · ${cached ? '复用结果，无新增请求' : '本次 AI 请求 1 次'}`,
+        phase: 'complete', message: `AI 复检完成：${suspect} 道答案不一致，${uncertain} 道需人工确认。页面答案未被修改。`,
+        reviewProgress: `已复检 ${rows.length} 题 · 未复检 ${skipped.length} 题 · ${cached ? '复用结果，无新增请求' : '本次 AI 请求 1 次'}${scope.length !== 1 || !scope[0].snapshot.allLoaded ? ' · 范围仅当前已加载题目' : ''}`,
+        reviewSummary: { loaded: loadedRows.length, reviewed: rows.length, completePaper: scope.length === 1 && scope[0].snapshot.allLoaded, skipped },
         reviewAvailable: true, reviewError: undefined,
       });
     } catch (error) {
@@ -596,6 +632,9 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
   };
   const unsubscribeInvalidation = deps.runtime.subscribeInvalidation?.(() => {
     if (disposed) return;
+    // Late SPA mounts are expected while a user-triggered review is discovering its scope.
+    // No provider request has been sent yet; identity/version checks still protect results.
+    if (run?.kind === 'review' && run.reviewScanning) return;
     invalidateResults(); lastRange = undefined;
     ++historyRevision;
     ++previewRevision;

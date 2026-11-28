@@ -48,6 +48,24 @@ test('missing paper identity and ambiguous next controls do not offer navigation
     assert.equal(inspectPaperFlow(h.win,h.inspect()).canNext,false);
   }finally{h.dom.window.close();}
 });
+test('repeated flow saves reuse confirmation; interrupted saves never click again for unchanged answers', async () => {
+  const h = harness();
+  try {
+    h.fill();
+    assert.equal((await handleAnswerPageCommand(h.win, h.command('save', true))).outcome, 'saved');
+    assert.equal((await handleAnswerPageCommand(h.win, h.command('save', true))).outcome, 'saved');
+    assert.equal(h.calls.save, 1);
+    h.dom.window.document.querySelector<HTMLInputElement>('input[value=b]')!.checked = true;
+    h.setAck(false);
+    const command = h.command('save', true);
+    const pending = handleAnswerPageCommand(h.win, command);
+    await handleAnswerPageCommand(h.win, { action: 'cancel' });
+    assert.equal((await pending).ok, false);
+    const repeated = await handleAnswerPageCommand(h.win, command);
+    assert.equal(repeated.ok, false); assert.match(repeated.error!, /阻止重复保存/);
+    assert.equal(h.calls.save, 2); assert.equal(h.calls.submit, 0);
+  } finally { h.dom.window.close(); }
+});
 test('real queue and page handlers process two constructed pages, save both, and leave final submission untouched', async () => {
   const h=harness(); let progress:PaperFlowProgress|undefined;
   const runtime:AnswerRuntime={scan:async()=>[{frameId:0,snapshot:h.inspect().snapshot}],page:async(_,command)=>{const r=await handleAnswerPageCommand(h.win,command);if(!r.ok)throw new Error(r.error);return r;},cancel(){void handleAnswerPageCommand(h.win,{action:'cancel'});}};

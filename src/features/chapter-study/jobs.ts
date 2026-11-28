@@ -3,6 +3,7 @@
  * 只依赖平台公开的 DOM 结构与播放器接口，无法继续时保留人工处理。
  */
 import type { DiscoveredStudyTask, StudyPageWindow } from './discovery';
+import { findPdfReader, isPdfCoursewareUrl, scrollPdfReaderToBottom } from './pdf-reader';
 import { StudyTaskScope } from './task-scope';
 import type { StudyPreferences, StudyTaskOutcome, StudyTaskProgress } from './types';
 
@@ -474,12 +475,40 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
   });
 }
 
-async function runCourseware(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {
+async function finishCoursewareJob(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {
   if (typeof win.finishJob !== 'function') return attention('当前课件缺少 finishJob 接口，请手动完成阅读。');
   scope.check();
   win.finishJob();
   await scope.wait(3000);
   return acted('已调用课件阅读接口，等待目录绿勾确认。');
+}
+
+async function runPdfCourseware(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {
+  const deadline = Date.now() + 15_000;
+  let frame = findPdfReader(win.document);
+  while (!frame && Date.now() < deadline) {
+    await scope.wait(200);
+    frame = findPdfReader(win.document);
+  }
+  if (!frame) {
+    if (!win.document.querySelector('iframe#panView') && win.document.querySelector('#img.imglook img') && typeof win.finishJob === 'function') {
+      return finishCoursewareJob(win, scope);
+    }
+    return attention('PDF 阅读器未就绪，请检查课件后重试。');
+  }
+  try {
+    await scrollPdfReaderToBottom(frame, scope.signal);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'name' in error && error.name === 'AbortError') throw error;
+    return attention(error instanceof Error ? error.message : String(error));
+  }
+  await scope.wait(3000);
+  return acted('PDF 课件已滚动到底部，等待目录绿勾确认。');
+}
+
+function runCourseware(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {
+  return isPdfCoursewareUrl(win.location.href) || win.document.querySelector('iframe#panView')
+    ? runPdfCourseware(win, scope) : finishCoursewareJob(win, scope);
 }
 
 async function runAudioPpt(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {

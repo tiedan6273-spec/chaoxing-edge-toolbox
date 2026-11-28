@@ -12,6 +12,12 @@ export const requestChatCompletion: typeof request = async (config, messages, si
   let usage: TokenUsage | undefined;
   try {
     return await request(config, messages, signal, progress, { ...options, onUsage: value => { usage = value; options.onUsage?.(value); } });
+  } catch (error) {
+    // Explicit HTTP rejection happened before generation; it must not poison a budget as unknown usage.
+    if (!usage && error instanceof ModelRequestError && [400, 401, 402, 403, 404, 422, 429].includes(error.httpStatus ?? 0)) {
+      usage = { input: 0, output: 0, cached: 0, reasoning: 0 };
+    }
+    throw error;
   } finally {
     await finishUsage(ticket, usage).catch(() => { throw new ModelRequestError('usage-storage', 'AI 请求已结束，但用量保存失败。请核对账单并检查扩展存储，避免重复请求。'); });
   }

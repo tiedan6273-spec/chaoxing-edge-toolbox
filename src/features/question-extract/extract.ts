@@ -14,7 +14,7 @@ export type ExtractedQuestion = {
 const CONTAINERS = '.questionLi, .TiMu, .question-item, .questionItem';
 const STEMS = '.mark_name, .Zy_TItle, .question-title, .questionTitle';
 const OPTIONS = '.mark_letter, .Zy_ulTop, .question-options, .questionOptions';
-const SUPPLEMENTS = '.reading_answer, .filling_answer, .firstUlList, .secondUlList';
+const SUPPLEMENTS = '.reading_answer, .filling_answer, .firstUlList, .secondUlList, .line_wid_half.fl, .line_wid_half.fr';
 const EXCLUDED = [
   'script', 'style', 'noscript', 'template', 'iframe', 'object', 'embed',
   'textarea', 'select', 'button', 'canvas', 'svg', 'audio', 'video',
@@ -24,7 +24,7 @@ const EXCLUDED = [
   '.studentAnswer', '.student-answer', '.answer', '.answer-content',
   '.reference-answer', '.Py_answer', '.mark_answer',
   '.answer-analysis', '.answerAnalysis', '.analysis', '.eidt_button',
-  '.compilation_result', '.result-container', '.maskBox',
+  '.compilation_result', '.result-container', '.maskBox', '.asFlagBtn',
   '[data-cx-toolbox]', '#cx-toolbox-root',
 ].join(', ');
 const BLOCKS = new Set([
@@ -212,7 +212,9 @@ function render(node: Node, context: Context): string {
   const text = children(element, context);
   if (element.matches('.saveSingleSelect[data]')) {
     const label = element.getAttribute('data') ?? '';
-    return `\n\n${/^[A-Z]$/.test(label) ? `${label}. ` : ''}${text}\n\n`;
+    const letter = /^[A-Z]$/.test(label);
+    const body = letter && text.trim() === label ? '' : text;
+    return `\n\n${letter ? `${label}. ` : ''}${body}\n\n`;
   }
   if (tag === 'A') {
     const url = safeUrl(element.getAttribute('href'), context.baseUrl);
@@ -280,7 +282,7 @@ export function extractQuestions(root: Document | Element, baseUrl?: string): Ex
     // Observed chapter controls can omit Zy_ulTop, while homework uses answer_p rows.
     if (container.matches('.TiMu')) candidates.push(...Array.from(container.querySelectorAll('ul')).filter(list => list.querySelector('li .after')));
     if (container.matches('.questionLi')) candidates.push(...Array.from(container.querySelectorAll('.answerBg .answer_p')).map(option => {
-      const row = option.closest('li');
+      const row = option.closest('li,.answerBg');
       return row && row !== container && container.contains(row) ? row : option;
     }));
     const optionBlocks = [...new Set(candidates)]

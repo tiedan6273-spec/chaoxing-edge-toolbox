@@ -5,6 +5,7 @@ import { prepareQuestionImages } from './images';
 import { prepareQuestionFont } from '../question-font';
 import { captureQuestionSnapshotMarkdown } from '../question-extract/snapshot';
 import { handlePaperFlow } from './flow-page';
+import { beginSave, confirmSave } from './save-receipt';
 
 const operations = new WeakMap<Document, AbortController>();
 
@@ -215,6 +216,8 @@ async function finish(win: Window, command: Extract<AnswerPageCommand, { action:
   const deadline = Date.now() + 6000;
   let confirmed = false;
   validate();
+  const receipt = JSON.stringify(['chapter', command.scopeKey, command.policy, command.expected]);
+  if (command.policy === 'save' && beginSave(win.document, receipt) === 'saved') return { ok: true, outcome: 'saved' };
   action.click();
   while (Date.now() < deadline) {
     assertActive(signal);
@@ -222,7 +225,10 @@ async function finish(win: Window, command: Extract<AnswerPageCommand, { action:
     if (command.policy === 'submit' && live.snapshot.complete) return { ok: true, outcome: 'submitted' };
     for (const [element, text] of successMessages(win)) {
       if (baseline.get(element) === text) continue;
-      if (command.policy === 'save' && /^(?:答案)?(?:保存成功|已保存)[！!。]?$/.test(text)) return { ok: true, outcome: 'saved' };
+      if (command.policy === 'save' && /^(?:答案)?(?:保存成功|已保存)[！!。]?$/.test(text)) {
+        confirmSave(win.document, receipt);
+        return { ok: true, outcome: 'saved' };
+      }
       if (command.policy === 'submit' && /^(?:试卷|测验|答案)?提交成功[！!。]?$/.test(text)) return { ok: true, outcome: 'submitted' };
     }
     if (command.policy === 'submit' && !confirmed) {

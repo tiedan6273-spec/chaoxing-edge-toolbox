@@ -40,6 +40,8 @@ export interface ApplicableAnswer {
 }
 export interface AnswerControlSnapshot {
   ready: boolean; version: string; hasContent: boolean; complete: boolean; answer: ApplicableAnswer; error?: string;
+  /** Reliable read state, independent of whether writing is allowed. Older bridges omit this. */
+  readable?: boolean;
 }
 export interface QuestionPageSnapshot {
   documentKey: string; scopeKey: string; scene: 'chapter-test' | 'homework' | 'exam' | 'unsupported';
@@ -103,6 +105,7 @@ export interface QuestionAnswerState {
   previewing?: boolean; previewStale?: boolean; papers?: AnswerPaper[];
   completion?: 'saving' | 'submitting' | 'saved' | 'submitted' | 'unconfirmed';
   reviewing?: boolean; reviewProgress?: string; reviewError?: string; reviewAvailable?: boolean;
+  reviewSummary?: { loaded: number; reviewed: number; completePaper: boolean; skipped: Array<{ number: string; reason: string }> };
 }
 export interface QuestionAnswerController {
   flow?: import('./flow-controller').PaperFlowController;

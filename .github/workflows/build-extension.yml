@@ -3,6 +3,7 @@ name: 构建 Edge 扩展
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -11,22 +12,84 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+          persist-credentials: false
+      - id: source
+        name: 记录构建提交
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "TOOLBOX_BUILD_COMMIT=$commit" >> "$GITHUB_ENV"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
       - name: 安装依赖
         run: npm ci
-      - name: 检查并构建 dist
-        run: npm run check
+      - name: 静态检查与核心冒烟
+        run: |
+          npm run typecheck
+          npm run lint
+          npm run smoke
+      - name: 构建 dist
+        run: npm run build
       - name: 打包扩展
         run: node scripts/package.mjs
-      - name: 上传可下载扩展包
+      - name: 核验正式版并生成说明
+        if: github.ref_type == 'tag'
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
+          const build = JSON.parse(readFileSync('dist/build-info.json', 'utf8'));
+          assert.equal(process.env.GITHUB_REF_NAME, 'v' + version);
+          assert.equal(build.version, version);
+          assert.equal(build.source, 'github-release');
+          assert.equal(build.commit, process.env.TOOLBOX_BUILD_COMMIT);
+          NODE
+          node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --out release/RELEASE_NOTES.md
+      - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
           name: chaoxing-edge-toolbox-${{ github.sha }}
-          path: release/*.zip
+          path: release/
           if-no-files-found: error
           retention-days: 30
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: publish-${{ github.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.ref_name }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: chaoxing-edge-toolbox-${{ github.sha }}
+          path: release
+      - name: 核对标签提交并发布正式版
+        env:
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$BUILT_COMMIT"
+          tag="$GITHUB_REF_NAME"
+          zip="release/chaoxing-edge-toolbox-${tag#v}.zip"
+          test -s "$zip"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" "$zip" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --draft=false --prerelease=false --notes-file release/RELEASE_NOTES.md --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "$zip" --verify-tag --title "$tag" --notes-file release/RELEASE_NOTES.md --repo "$GITHUB_REPOSITORY"
+          fi

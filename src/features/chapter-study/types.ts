@@ -56,6 +56,8 @@ export interface StudySession {
   courseKey: string; runId: string; anchorId: string; visited: string[]; skipped: string[];
   completed: number; paused: boolean; expectedChapterId?: string; finished?: boolean; startMode?: StudyStartMode;
   startedByUser?: boolean;
+  /** Stable chapter/card/job identities survive iframe replacement and tab reload. */
+  quizzes?: { key: string; outcome?: StudyTaskOutcome }[];
 }
 export interface StudyController {
   getState(): StudyState;

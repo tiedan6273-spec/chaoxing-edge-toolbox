@@ -30,6 +30,9 @@ export const questionAnswerStyles = `
 .answer-settings-actions { flex-direction: row; }
 .answer-review-actions { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--border-inner); border-radius: 10px; background: var(--surface-page); }
 .answer-review-actions .button { width: 100%; }
+.answer-review-scope { color: var(--text-body); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.answer-review-scope summary { cursor: pointer; }
+.answer-review-scope ul { max-height: 160px; overflow-y: auto; padding-left: 18px; margin: 6px 0 0; }
 .answer-review-status { margin: 0; color: var(--text-muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .answer-review-status[data-kind="error"], .answer-review-status[data-kind="suspect"] { color: var(--error-text); }
 .answer-review-status[data-kind="uncertain"] { color: var(--warning-text); }

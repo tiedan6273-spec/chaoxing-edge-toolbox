@@ -38,8 +38,16 @@ export function isPlatformUrl(value: string | undefined, platform: PlatformId): 
   return getPlatform(value)?.id === platform;
 }
 
+/** Editor documents contain answer text, not independent learning or exam pages. */
+export function isEditorFrame(element: Element): boolean {
+  return element.tagName === 'IFRAME' && (Boolean(element.closest('.edui-editor,.edui-editor-iframeholder'))
+    || /^ueditor_/i.test(element.id) || /^javascript:/i.test(element.getAttribute('src') ?? ''));
+}
+
 /** Blank frames inherit only an explicitly supported parent/referrer. */
 export function getDocumentPlatform(win: Window): Platform | undefined {
+  try { if (win.frameElement && isEditorFrame(win.frameElement)) return undefined; }
+  catch { /* Cross-origin pages are still classified by their own URL. */ }
   const platform = getPlatform(win.location.href);
   if (platform || !['about:blank', 'about:srcdoc'].includes(win.location.href)) return platform;
   try {

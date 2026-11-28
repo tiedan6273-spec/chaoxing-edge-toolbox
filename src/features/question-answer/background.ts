@@ -22,7 +22,7 @@ export interface AnswerFrameSnapshot { frameId: number; documentId?: string; sna
 export function installQuestionAnswerBroker(): void {
   const tabs = new Map<number, Map<number, Peer>>();
   const ownership = createAnswerOwnership<Peer>();
-  const relevant = (peer: Peer) => peer.frameId === 0 || Boolean(peer.snapshot && peer.snapshot.scene !== 'unsupported')
+  const relevant = (peer: Peer) => peer.frameId === 0 || Boolean(peer.snapshot && peer.snapshot.scene !== 'unsupported' && peer.snapshot.questions.length)
     || /\/(?:work|exam)\//i.test(peer.port.sender?.url ?? '');
   const changed = (peers: Map<number, Peer>) => {
     try { peers.get(0)?.port.postMessage({ kind: 'frame-changed' }); } catch { /* The owner has left. */ }
@@ -96,9 +96,13 @@ export function installQuestionAnswerBroker(): void {
         if (relevant(peer)) { peer.snapshot = undefined; changed(peers); }
         return;
       }
-      if (message.kind === 'page-result' && isAnswerPageResult(message.result)) {
+      if (message.kind === 'page-result') {
         const pending = peer.pending.get(message.id);
-        if (pending) { clearTimeout(pending.timer); peer.pending.delete(message.id); idle(peer); pending.resolve(message.result); }
+        if (pending) {
+          clearTimeout(pending.timer); peer.pending.delete(message.id); idle(peer);
+          if (isAnswerPageResult(message.result)) pending.resolve(message.result);
+          else pending.reject(new Error('题目页面返回的数据格式异常，请重新识别当前页。'));
+        }
         return;
       }
       if (frameId !== 0 || message.kind !== 'request') return;
@@ -113,12 +117,17 @@ export function installQuestionAnswerBroker(): void {
           checkOwner();
           const results = await Promise.allSettled([...peers.values()].filter(target => target.platform === peer.platform).map(async target => {
             const result = await request(target, { action: 'inspect' });
-            if (peers.get(target.frameId) !== target || !result.ok || !result.snapshot) return undefined;
+            if (peers.get(target.frameId) !== target) return undefined;
+            if (!result.ok || !result.snapshot) throw new Error(result.error || '题目页面没有返回扫描结果，请重新识别当前页。');
             target.snapshot = result.snapshot;
             return { frameId: target.frameId, documentId: target.documentId, snapshot: result.snapshot };
           }));
           checkOwner();
-          return results.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : []);
+          const frames = results.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : []);
+          const failure = results.find(result => result.status === 'rejected');
+          if (!frames.some(frame => frame.snapshot.questions.length) && failure?.status === 'rejected') throw failure.reason;
+          // Empty inherited editor/widget documents are not separate papers.
+          return frames.filter(frame => frame.snapshot.questions.length > 0);
         }
         if (message.operation !== 'page' || !Number.isSafeInteger(message.frameId) || !isAnswerPageCommand(message.command)) throw new Error('无效的答题命令。');
         const command = message.command;
@@ -129,6 +138,16 @@ export function installQuestionAnswerBroker(): void {
         const target = peers.get(message.frameId as number);
         if (!target || target.platform !== peer.platform || target.documentId !== message.documentId) throw new Error('题目框架已更换，请重新扫描。');
         if (command.action !== 'inspect' && command.action !== 'cancel') {
+          if ((command.action === 'read' || command.action === 'images') && !target.snapshot) {
+            // A debounced SPA notification can arrive after scan() and clear its census.
+            // Restore read-only scope, then revalidate the original identity below.
+            // Writing/saving never takes this recovery path.
+            const refreshed = await request(target, { action: 'inspect' });
+            checkOwner();
+            if (peers.get(target.frameId) !== target) throw new Error('题目框架已更换，请重新扫描。');
+            if (!refreshed.ok || !refreshed.snapshot) throw new Error(refreshed.error || '题目重新识别失败，请重试复检。');
+            target.snapshot = refreshed.snapshot;
+          }
           if (!target.snapshot || target.snapshot.documentKey !== command.documentKey || target.snapshot.scopeKey !== command.scopeKey) throw new Error('题目已离开当前答题范围。');
           if ('key' in command && !target.snapshot.questions.some(question => question.key === command.key && question.fingerprint === command.fingerprint)) throw new Error('题目内容已变化，请重新扫描。');
           if (command.action === 'finish' && target.snapshot.scene !== 'chapter-test') throw new Error('自动保存或提交只用于章节测验联动。');

@@ -181,7 +181,7 @@ test('model list saves ordered toggles, rolls back cancelled edits and isolates 
     written = undefined; click('.save-api'); await until(() => !!written && root.getAttribute('aria-busy') === 'false');
     assert.deepEqual(written!.profiles.map(p => [p.id,p.priority,p.enabled]), [['second',1,false],['legacy',2,true]]);
     click('[data-preset="deepseek-1017"]');
-    assert.equal(model.value, 'deepseek-v4.1-flash-1017');
+    assert.equal(model.value, 'deepseek-flash');
     assert.equal(root.querySelector<HTMLInputElement>('#api-key')!.value, '');
     assert.equal(root.querySelectorAll('.model-row').length, 3); click('.cancel-model');
     assert.equal(root.querySelectorAll('.model-row').length, 2); click('[data-profile=legacy] .model-name');
@@ -190,6 +190,21 @@ test('model list saves ordered toggles, rolls back cancelled edits and isolates 
     assert.equal(root.querySelector<HTMLInputElement>('#api-key')!.value, ''); click('.cancel-model');
     click('[data-profile=legacy] .model-name'); assert.equal(root.querySelector<HTMLInputElement>('#api-key')!.value, 'fake-only'); click('.cancel-model');
     assert.equal(root.querySelector<HTMLInputElement>('#api-key')!.value, ''); assert.ok(!root.querySelector('.model-list')!.textContent!.includes('fake-only'));
+    click('[data-preset="deepseek-1017"]');
+    model.value = 'deepseek-v4.1-flash-1017'; root.querySelector<HTMLInputElement>('#api-key')!.value = 'fake-deepseek';
+    model.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    written = undefined; root.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    await until(() => Boolean(written) && root.getAttribute('aria-busy') === 'false');
+    const brokenId = written!.profiles.find(p => p.config.apiKey === 'fake-deepseek')!.id;
+    click(`[data-profile="${brokenId}"] .model-name`); click('.repair-deepseek');
+    assert.equal(model.value, 'deepseek-flash'); assert.equal(root.querySelector<HTMLInputElement>('#api-key')!.value, 'fake-deepseek');
+    click('.cancel-model'); assert.equal(root.dataset.dirty, 'false');
+    click(`[data-profile="${brokenId}"] [aria-label^="修正官方 ID"]`);
+    assert.equal(root.dataset.dirty, 'true'); assert.equal(tests.length, 1);
+    written = undefined; click('.save-api'); await until(() => Boolean(written) && root.getAttribute('aria-busy') === 'false');
+    const fixed = written!.profiles.find(p => p.id === brokenId)!;
+    assert.equal(fixed.config.model, 'deepseek-flash'); assert.equal(fixed.config.apiKey, 'fake-deepseek');
+    assert.ok(!root.querySelector('.model-list')!.textContent!.includes('fake-deepseek'));
   } finally { dispose?.(); dom.window.close(); for (const [k, d] of previous) { if (d) Object.defineProperty(globalThis, k, d); else Reflect.deleteProperty(globalThis, k); } }
 });
 
@@ -202,12 +217,12 @@ test('budget ring shows known spending, clamps only its arc, and distinguishes u
   status.ledger.pending = ['in-flight']; assert.match(usageRingState(status).detail, /进行中/);
 });
 
-test('presets create empty-key configs and requested 1017 model ID reaches the real request body unchanged', async () => {
-  for (const preset of API_PRESETS) { const value = presetApiConfig(preset.id); assert.equal(value.apiKey, ''); assert.ok(value.endpoint.endsWith('/chat/completions')); }
+test('presets create empty-key configs and official 1017 uses its documented API ID', async () => {
+  for (const preset of API_PRESETS) { const value = presetApiConfig(preset.id); assert.equal(value.apiKey, ''); assert.ok(!value.endpoint || value.endpoint.endsWith('/chat/completions')); }
   assert.equal(presetApiConfig('mimo-flash').model, 'mimo-v2.6-flash');
   assert.notEqual(new URL(presetApiConfig('mimo-plan').endpoint).host, new URL(presetApiConfig('mimo-flash').endpoint).host);
   const previous = globalThis.fetch; let calls = 0;
-  globalThis.fetch = async (_, init) => { calls++; const body = JSON.parse(init!.body as string); assert.equal(body.model, 'deepseek-v4.1-flash-1017'); return new Response(JSON.stringify({ choices: [{ message: { content: '连接成功' }, finish_reason: 'stop' }] }), { headers: { 'Content-Type': 'application/json' } }); };
+  globalThis.fetch = async (_, init) => { calls++; const body = JSON.parse(init!.body as string); assert.equal(body.model, 'deepseek-flash'); return new Response(JSON.stringify({ choices: [{ message: { content: '连接成功' }, finish_reason: 'stop' }] }), { headers: { 'Content-Type': 'application/json' } }); };
   try { await requestChatCompletion({ ...presetApiConfig('deepseek-1017'), apiKey: 'fake-only' }, [{ role: 'user', content: 'test' }], new AbortController().signal); assert.equal(calls, 1); }
   finally { globalThis.fetch = previous; }
 });

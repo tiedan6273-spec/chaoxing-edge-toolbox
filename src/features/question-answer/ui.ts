@@ -7,7 +7,7 @@ import { formatQuestionSnapshot, formatQuestionSnapshots } from '../question-ext
 import { canPreviewQuestions } from './permissions';
 import { createQuestionImages } from './question-images';
 import { createAnswerExchangeView } from '../answer-exchange/ui';
-import { isCompleteApplicableAnswer, answerDifference } from './review';
+import { answerDifference } from './review';
 import { formatApplicableAnswer } from './answer-format';
 import { createResultsExportView } from './export-ui';
 import { createLocalBankPicker } from '../local-question-bank/picker-ui';
@@ -167,12 +167,12 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   const anchor = createElement('p', 'editor-hint answer-range-anchor');
   operationControls.append(modeLabel, rangeLabel, anchor);
   const reviewActions = createElement('div', 'answer-review-actions');
-  const reviewButton = button('AI 整卷复检', 'review', true);
+  const reviewButton = button('AI 复检当前页', 'review', true);
   const reviewStop = button('停止复检', 'review-stop');
   const reviewAgain = button('重新请求 AI', 'review-again');
   const reviewConfirm = createElement('div', 'answer-replace-confirm');
   reviewConfirm.hidden = true;
-  reviewConfirm.append(createElement('p', '', '将重新发送整卷并产生一次新的 AI 用量。'));
+  reviewConfirm.append(createElement('p', '', '将重新读取当前页并产生一次新的 AI 复检用量。'));
   const confirmReview = button('确认重新复检', 'review-confirm');
   const cancelReview = button('取消', 'review-cancel');
   reviewConfirm.append(confirmReview, cancelReview);
@@ -183,8 +183,15 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   const reviewStatus = createElement('p', 'answer-review-status');
   reviewStatus.setAttribute('role', 'status');
   reviewStatus.setAttribute('aria-live', 'polite');
-  reviewActions.append(reviewButton, reviewStop, reviewAgain, reviewConfirm, reviewStatus);
-  root.append(heading, operationControls, configuration, message, diagnostic.element, progressLine, completion, paperStatus, differences, grid, rows, history, usage.element, copyActions, resultExport.element, copyStatus, copyFallback, reviewActions, exchange.element);
+  const reviewSettings = button('配置 AI', 'review-settings');
+  const reviewScope = createElement('details', 'answer-review-scope');
+  const reviewScopeTitle = createElement('summary');
+  const reviewSkipped = createElement('ul');
+  reviewScope.append(reviewScopeTitle, reviewSkipped);
+  reviewActions.append(reviewStatus, reviewAgain, reviewSettings, reviewConfirm, reviewScope);
+  if (dependencies.embedded) reviewActions.prepend(reviewButton, reviewStop);
+  else actions.append(reviewButton, reviewStop);
+  root.append(heading, reviewActions, operationControls, configuration, message, diagnostic.element, progressLine, completion, paperStatus, differences, grid, rows, history, usage.element, copyActions, resultExport.element, copyStatus, copyFallback, exchange.element);
   const flowView = dependencies.answer.flow ? createPaperFlowView(dependencies.answer.flow) : undefined;
   if (flowView) root.insertBefore(flowView.element, history);
 
@@ -542,13 +549,10 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     inspect.disabled = state.running || Boolean(state.previewing) || Boolean(state.history?.busy) || saving || !previewEnabled;
     inspect.hidden = !dependencies.answer.preview || state.running;
     if (inspect.parentElement !== actions) actions.prepend(inspect);
-    const paper = state.papers?.length === 1 ? state.papers[0] : undefined;
-    // 章节测验叫「保存」，独立作业/考试叫「暂时保存」；提示文案跟页面按钮对齐。
-    const saveLabel = paper?.scene === 'chapter-test' ? '保存' : '暂时保存';
     const allLoaded = state.papers?.length && state.papers.every(item => item.allLoaded);
     paperStatus.hidden = !state.rows.length || Boolean(allLoaded && !state.previewStale);
     paperStatus.textContent = state.previewStale ? `上次阅览（页面已更换）· ${state.rows.length} 题，请刷新阅览`
-      : `仅阅览已加载题目；整卷复检前请先在页面点「${saveLabel}」再刷新阅览`;
+      : '仅识别当前已加载题目；尚未确认整卷题量，请检查分页并刷新题目';
     paperStatus.dataset.kind = state.previewStale ? 'warning' : 'info';
     const completionLabels = { saving: '正在暂时保存…', submitting: '正在提交…', saved: '已暂时保存 · 待提交', submitted: '平台已确认提交成功', unconfirmed: '尚未确认保存或提交成功，请检查页面提示' };
     completion.hidden = !state.completion && !state.rows.some(row => row.phase === 'filled');
@@ -564,33 +568,20 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     stop.hidden = !enabled || Boolean(dependencies.embedded) || !state.running || !showRunActions;
     featureSettings.hidden = !settings || !settings.enabled || (enabled && state.sources?.ai.enabled !== false);
     const reviewSupported = Boolean(dependencies.answer.reviewAnswers);
-    const allRowsInPaper = Boolean(paper && paper.rowIds.length === state.rows.length
-      && paper.rowIds.every(id => state.rows.some(row => row.id === id)));
-    const incomplete = state.rows.filter(row => !isCompleteApplicableAnswer(row.target.question, row.currentAnswer));
-    const unsupported = state.rows.filter(row => !row.target.question.supported);
-    const hasImages = state.rows.some(row => row.target.question.images.length);
-    let reviewReason = '';
-    if (!reviewSupported) reviewReason = '当前版本未接入整卷复检。';
-    else if (!enabled) reviewReason = '请先开启批量答题功能。';
-    else if (state.reviewing) reviewReason = state.reviewProgress || '正在复检整卷…';
-    else if (!state.rows.length || !state.papers?.length) reviewReason = '读取整卷后可用。';
-    else if (state.previewStale) reviewReason = '题目页面已更换，请先刷新阅览。';
-    else if (state.papers.length !== 1 || !allRowsInPaper) reviewReason = '仅支持单一且完整的整卷。';
-    else if (paper?.complete) reviewReason = '平台已显示本卷完成，不能再复检。';
-    else if (!paper?.allLoaded) reviewReason = `尚未核实整卷题量或页面仍有分页：请先在页面点「${saveLabel}」再刷新阅览。`;
-    else if (unsupported.length) reviewReason = `仍有 ${unsupported.length} 道题不支持复检。`;
-    else if (state.rows.some(row => row.target.question.textRecognition?.status === 'pending')) reviewReason = '仍有题目文字正在识别。';
-    else if (state.rows.some(row => row.readOnly)) reviewReason = '仍有题目控件未就绪或只可阅览。';
+    let reviewReason: string;
+    if (!settings) reviewReason = '正在读取工具箱设置，请稍候。';
+    else if (!settings.enabled) reviewReason = '请先启用工具箱；复检入口会保留。';
+    else if (state.reviewing) reviewReason = state.reviewProgress || '正在复检当前页…';
+    else if (!settings.features['ai-answer']) reviewReason = '请在功能设置中启用 AI 作答；无需开启自动填写。';
     else if (state.sourcesError || !state.sources) reviewReason = '正在读取 AI 配置，请稍候。';
     else if (!state.sources.ai.enabled) reviewReason = 'AI 作答功能未启用。';
     else if (!state.sources.ai.configured || !state.sources.ai.authorized) reviewReason = '尚未配置并授权 AI 接口。';
-    else if (hasImages && state.sources.ai.supportsImages !== true) reviewReason = '整卷含图片题，请先启用支持图片输入的模型。';
-    else if (incomplete.length) reviewReason = `还有 ${incomplete.length} 道题未完整作答。`;
-    else if (state.running || saving || state.sourceSaving) reviewReason = state.reviewing ? '正在复检整卷…' : '当前已有其他答题任务。';
-    reviewActions.hidden = !enabled || !reviewSupported;
+    else if (state.running || saving || state.sourceSaving) reviewReason = '当前已有其他任务，请结束后再复检。';
+    else reviewReason = '点击后自动重新识别，复核当前已加载的完整答案；未复核题目会列出原因。复检不改写、保存或提交答案。';
+    reviewActions.hidden = !reviewSupported;
     reviewButton.hidden = !reviewSupported;
-    reviewButton.textContent = state.reviewing ? '复检进行中…' : state.reviewAvailable ? '核对并复用复检结果' : 'AI 整卷复检';
-    reviewButton.disabled = !enabled || Boolean(state.reviewing) || Boolean(reviewReason) || Boolean(state.previewing) || Boolean(state.history?.busy);
+    reviewButton.textContent = state.reviewing ? '复检进行中…' : state.reviewAvailable ? '核对并复用复检结果' : 'AI 复检当前页';
+    reviewButton.disabled = state.running || saving || Boolean(state.sourceSaving) || Boolean(state.history?.busy);
     reviewStop.hidden = !state.reviewing;
     reviewAgain.hidden = !state.reviewAvailable || Boolean(state.reviewing);
     reviewAgain.disabled = reviewButton.disabled;
@@ -606,12 +597,22 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       : state.rows.some(row => row.review?.status === 'suspect') ? 'suspect'
         : state.rows.some(row => row.review?.status === 'uncertain') ? 'uncertain'
           : reviewReason && !state.reviewing ? 'muted' : 'info';
+    reviewScope.hidden = !state.reviewSummary;
+    if (state.reviewSummary) {
+      const summary = state.reviewSummary;
+      reviewScopeTitle.textContent = `范围：已加载 ${summary.loaded} 题 · 已复检 ${summary.reviewed} · 未复检 ${summary.skipped.length}${summary.completePaper ? '' : ' · 未确认整卷'}`;
+      const signature = JSON.stringify(summary.skipped);
+      if (reviewSkipped.dataset.signature !== signature) {
+        reviewSkipped.dataset.signature = signature;
+        reviewSkipped.replaceChildren(...summary.skipped.map(item => createElement('li', '', `第 ${item.number} 题：${item.reason}`)));
+      }
+    }
     rows.hidden = state.rows.length === 0;
     grid.hidden = state.rows.length === 0;
     copyActions.hidden = !extractionEnabled || !state.rows.length;
     copyCurrent.disabled = !canCopy();
     copyAll.disabled = !canCopy();
-    resultExport.update(state, Boolean(settings?.enabled && (settings.features['question-extract'] || settings.features['question-answer']) && !saving));
+    resultExport.update(state, canPreviewQuestions(settings) && !saving);
     copyStatus.hidden = !copyStatus.textContent;
     const count = state.rows.filter(row => answerDifference(row)?.status === 'suspect').length;
     differences.hidden = !count;
@@ -654,6 +655,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     dependencies.answer.reviewAnswers?.();
   }, { signal });
   reviewStop.addEventListener('click', () => { if (state.reviewing) dependencies.answer.stop(); }, { signal });
+  reviewSettings.addEventListener('click', () => { void openSettings(settings?.features['ai-answer'] ? 'api' : 'features'); }, { signal });
   reviewAgain.addEventListener('click', () => { if (!reviewAgain.disabled) reviewConfirm.hidden = false; }, { signal });
   cancelReview.addEventListener('click', () => { reviewConfirm.hidden = true; }, { signal });
   confirmReview.addEventListener('click', () => { if (!confirmReview.disabled && !reviewConfirm.hidden) { reviewConfirm.hidden = true; dependencies.answer.reviewAnswers?.(true); } }, { signal });

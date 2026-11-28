@@ -1,6 +1,6 @@
 import { formatApplicableAnswer } from './answer-format';
 import { isCompleteApplicableAnswer } from './review';
-import type { AnswerRow, AnswerSource, ApplicableAnswer, QuestionAnswerState, QuestionKind, QuestionSnapshot } from './types';
+import { QUESTION_MARKDOWN_LIMIT, type AnswerRow, type AnswerSource, type ApplicableAnswer, type QuestionAnswerState, type QuestionKind, type QuestionSnapshot } from './types';
 
 export type ResultsExportFormat = 'txt' | 'json';
 export interface ResultsExportFile { name: string; mime: string; content: string; count: number }
@@ -29,6 +29,8 @@ function imageAddress(value: string, index: number): string {
 
 function questionData(question: QuestionSnapshot) {
   return { number: question.number, kind: question.kind, kindLabel: kindLabels[question.kind], stem: question.stem,
+    ...(!question.stem.trim() && question.markdown?.trim() ? { capturedText: question.markdown.trim().slice(0, QUESTION_MARKDOWN_LIMIT) } : {}),
+    readable: Boolean(question.stem.trim() || question.markdown?.trim()), supported: question.supported, reason: question.reason,
     options: question.options.map(option => ({ id: option.id, label: option.label, text: option.text })),
     fields: question.fields.map(field => ({ id: field.id, options: field.options?.map(option => ({ id: option.id, label: option.label, text: option.text })) })),
     children: question.children.map(child => ({ id: child.id, stem: child.stem, options: child.options.map(option => ({ id: option.id, label: option.label, text: option.text })) })),
@@ -76,8 +78,9 @@ function resultsText(data: ReturnType<typeof collectQuestionResults>): string {
     '图片保留链接；内嵌图片需在原页面查看。', ''];
   for (const item of data.items) {
     const question = item.question;
-    parts.push('='.repeat(40), `第 ${question.number || item.order} 题 · ${question.kindLabel}`, question.stem);
-    for (const option of question.options) parts.push(`${option.label}. ${option.text}`);
+    parts.push('='.repeat(40), `第 ${question.number || item.order} 题 · ${question.kindLabel}`,
+      question.stem || (question.capturedText ? `原页题目内容：\n${question.capturedText}` : `题干未读取：${question.reason || '当前页面未提供可读取的题目内容，请回原页核对。'}`));
+    if (!question.capturedText) for (const option of question.options) parts.push(`${option.label}. ${option.text}`);
     for (const [index, field] of question.fields.entries()) {
       parts.push(`${question.kind === 'line' ? '匹配项' : '填写位置'} ${index + 1}`);
       for (const option of field.options ?? []) parts.push(`${option.label}. ${option.text}`);

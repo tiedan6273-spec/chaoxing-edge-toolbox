@@ -1,6 +1,7 @@
 import { readApiSettings, saveApiSettings, testApiConnection } from './client';
 import { apiOrigin, apiSettingsOrigins, emptyApiConfig, emptyApiSettings, normalizeApiConfig, normalizeApiEndpoint, validateApiSettings, rankedProfiles, MAX_API_PROFILES, type ApiConfig, type ApiSettings, type ApiProfile } from './types';
 import { API_PRESETS, presetApiConfig } from './presets';
+import { needsDeepSeekRepair, repairDeepSeekConfig } from './deepseek';
 
 const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text = '', className = '') => {
   const element = document.createElement(tag); element.textContent = text; element.className = className; return element;
@@ -31,8 +32,8 @@ export function mountApiSettings(root: HTMLElement): () => void {
       <div class="model-meta"><div class="field"><label for="api-name">备注名称</label><input id="api-name" maxlength="80" required></div><div class="field"><label for="api-priority">优先级</label><input id="api-priority" type="number" min="1" max="999" step="1" required></div></div>
       <div class="field"><label for="api-endpoint">API 地址</label><input id="api-endpoint" type="url" inputmode="url" placeholder="https://服务商域名/v1" spellcheck="false" autocapitalize="none" maxlength="2048" aria-describedby="endpoint-preview endpoint-error" required><p class="field-help">可填写基础地址或完整 Chat Completions 地址。</p><p id="endpoint-preview" class="field-help endpoint-preview" hidden></p><p id="endpoint-error" class="field-error" hidden></p></div>
       <div class="field"><label for="api-key">API Key</label><div class="input-action"><input id="api-key" type="password" spellcheck="false" autocapitalize="none" autocomplete="off" maxlength="4096" required><button type="button" class="secondary reveal-key" aria-controls="api-key" aria-pressed="false">显示</button></div><p class="field-help">密钥仅保存在本机，列表中不显示。</p></div>
-      <div class="field"><label for="api-model">模型 ID</label><input id="api-model" spellcheck="false" autocapitalize="none" placeholder="服务商提供的准确模型 ID" maxlength="200" required><p class="field-help">模型 ID 按填写内容原样发送。</p></div>
-      <div class="model-capabilities"><label class="checkbox-row"><input id="api-enabled" type="checkbox"><span>启用此模型</span></label><label class="checkbox-row"><input id="api-images" type="checkbox"><span>支持图片输入</span></label><label class="checkbox-row"><input id="api-stream" type="checkbox"><span>流式响应</span></label></div>
+      <div class="field"><label for="api-model">模型 ID</label><input id="api-model" spellcheck="false" autocapitalize="none" placeholder="服务商提供的准确模型 ID" maxlength="200" required><p class="field-help model-id-help">模型 ID 按填写内容原样发送。</p><button type="button" class="secondary repair-deepseek" hidden>修正官方 ID</button></div>
+      <div class="model-capabilities"><label class="checkbox-row"><input id="api-enabled" type="checkbox"><span>启用此模型</span></label><label class="checkbox-row"><input id="api-images" type="checkbox"><span>支持图片输入</span></label><label class="checkbox-row"><input id="api-stream" type="checkbox"><span>流式响应</span></label><label class="checkbox-row"><input id="api-preserve-endpoint" type="checkbox"><span>原样保留地址</span></label></div>
       <details class="advanced-settings"><summary>调用与数据说明</summary><p class="field-help">数字越小越优先，相同时按列表顺序；图片题只使用支持图片的模型。每题独立请求，不附带历史题目；失败后暂停供你处理。</p><p class="field-help">只有服务商支持 image_url 时才开启图片输入。保存时申请所填接口域名的访问权限。</p></details>
       <div class="api-actions"><p class="editor-feedback field-help" role="status" aria-live="polite"></p><div class="button-row"><button type="submit" class="primary save-model">保存更改</button><button type="button" class="secondary test-api">测试此模型</button><button type="button" class="text-button cancel-model">取消编辑</button></div><p class="field-help">保存同步生效列表更改；连接测试发送一次短请求并计入用量。</p></div>
     </form>
@@ -45,6 +46,7 @@ export function mountApiSettings(root: HTMLElement): () => void {
   const endpoint = get<HTMLInputElement>('#api-endpoint'); const key = get<HTMLInputElement>('#api-key');
   const model = get<HTMLInputElement>('#api-model'); const enabled = get<HTMLInputElement>('#api-enabled');
   const images = get<HTMLInputElement>('#api-images'); const stream = get<HTMLInputElement>('#api-stream');
+  const preserveEndpoint = get<HTMLInputElement>('#api-preserve-endpoint');
   const preset = get<HTMLSelectElement>('#api-preset'); const save = get<HTMLButtonElement>('.save-api');
   const undo = get<HTMLButtonElement>('.model-undo'); const retry = get<HTMLButtonElement>('.retry-button');
   const reveal = get<HTMLButtonElement>('.reveal-key'); const test = get<HTMLButtonElement>('.test-api');
@@ -54,7 +56,7 @@ export function mountApiSettings(root: HTMLElement): () => void {
   const connections = new Map<string, { kind: string; text: string }>();
   const changed = () => JSON.stringify(settings) !== JSON.stringify(stored);
   const current = () => settings.profiles.find(p => p.id === selected);
-  const values = (): ApiConfig => normalizeApiConfig({ version: 1, endpoint: endpoint.value, apiKey: key.value, model: model.value, stream: stream.checked, supportsImages: images.checked });
+  const values = (): ApiConfig => normalizeApiConfig({ version: 1, endpoint: endpoint.value, apiKey: key.value, model: model.value, stream: stream.checked, supportsImages: images.checked, preserveEndpoint: preserveEndpoint.checked });
   function capture() {
     const p = current(); if (!p || !dialog.open) return;
     const next = values(); if (JSON.stringify(p.config) !== JSON.stringify(next)) connections.delete(p.id);
@@ -72,13 +74,14 @@ export function mountApiSettings(root: HTMLElement): () => void {
     const preview = get<HTMLElement>('#endpoint-preview'), error = get<HTMLElement>('#endpoint-error');
     preview.hidden = true; error.hidden = true; endpoint.removeAttribute('aria-invalid');
     if (!endpoint.value && !report) return false;
-    try { const value = normalizeApiEndpoint(endpoint.value); apiOrigin(value); preview.textContent = `实际请求地址：${value}`; preview.hidden = false; return true; }
+    try { const value = normalizeApiEndpoint(endpoint.value, preserveEndpoint.checked); apiOrigin(value); preview.textContent = `实际请求地址：${value}`; preview.hidden = false; return true; }
     catch (e) { if (report) { error.textContent = e instanceof Error ? e.message : '请检查 API 地址。'; error.hidden = false; endpoint.setAttribute('aria-invalid', 'true'); } return false; }
   }
   function apply(profile: ApiProfile) {
     name.value = profile.name; priority.value = String(profile.priority); enabled.checked = profile.enabled;
     endpoint.value = profile.config.endpoint; key.value = profile.config.apiKey; model.value = profile.config.model;
     images.checked = profile.config.supportsImages === true; stream.checked = profile.config.stream;
+    preserveEndpoint.checked = profile.config.preserveEndpoint === true;
     key.type = 'password'; reveal.textContent = '显示'; reveal.setAttribute('aria-pressed', 'false');
     get<HTMLElement>('#model-editor-title').textContent = checkpoint ? '编辑模型' : '添加模型';
     get<HTMLElement>('.model-editor-subtitle').textContent = provider(profile.config).name;
@@ -109,6 +112,13 @@ export function mountApiSettings(root: HTMLElement): () => void {
     [rows[from], rows[to]] = [rows[to], rows[from]]; rows.forEach((p, i) => { p.priority = i + 1; }); settings.profiles = rows;
     render(); list.querySelector<HTMLButtonElement>(`[data-profile="${id}"] [data-move="${offset}"]`)?.focus();
   }
+  function repair(profile: ApiProfile) {
+    profile.config = repairDeepSeekConfig(profile.config);
+    if (selected === profile.id && dialog.open) model.value = profile.config.model;
+    connections.delete(profile.id);
+    tell('已将官方调用 ID 修正为 deepseek-flash（对应 1017）；请保存更改后测试连接。');
+    render();
+  }
   function renderList() {
     const rows = ordered(settings); const first = rankedProfiles(settings)[0]?.id; list.replaceChildren();
     if (!rows.length) { const empty = node('div', '', 'model-empty'); empty.append(node('strong', loaded ? '接入你的第一个模型' : '正在读取模型…'), node('p', '选择 DeepSeek、MiMo，或添加支持 Chat Completions 的自定义接口。')); list.append(empty); }
@@ -124,10 +134,12 @@ export function mountApiSettings(root: HTMLElement): () => void {
       identity.append(heading, node('p', `${p.config.model || '待填写模型 ID'} · ${info.name === info.host ? info.host : info.name + (info.host ? ` / ${info.host}` : '')}`, 'model-address'));
       const tags = node('div', '', 'model-tags'); tags.append(node('span', p.config.supportsImages ? '文字 + 图片' : '仅文字', 'model-tag'), node('span', p.config.stream ? '流式' : '非流式', 'model-tag'));
       const savedProfile = stored.profiles.find(s => s.id === p.id); const draft = JSON.stringify(savedProfile) !== JSON.stringify(p);
-      const connection = connections.get(p.id); const state = node('span', draft ? '待保存' : !p.enabled ? '已停用' : connection?.text ?? '已配置', 'model-state'); state.dataset.kind = draft ? 'draft' : connection?.kind ?? 'saved';
+      const needsRepair = needsDeepSeekRepair(p.config);
+      const connection = connections.get(p.id); const state = node('span', needsRepair ? '需修正官方 ID' : draft ? '待保存' : !p.enabled ? '已停用' : connection?.text ?? '已配置', 'model-state'); state.dataset.kind = needsRepair ? 'error' : draft ? 'draft' : connection?.kind ?? 'saved';
       const actions = node('div', '', 'model-row-actions');
       const action = (label: string, title: string, run: (button: HTMLButtonElement) => void, disabled = false) => { const b = node('button', label, 'model-row-action'); b.type = 'button'; b.title = title; b.setAttribute('aria-label', `${title} ${p.name}`); b.disabled = disabled || Boolean(busy); b.onclick = () => run(b); actions.append(b); return b; };
       action('编辑', '配置', b => edit(p, b)); action(busy === 'test' && selected === p.id ? '连接中…' : '测试', '测试', () => { void testProfile(p.id); }, changed());
+      if (needsRepair) action('修正 ID', '修正官方 ID', () => repair(p));
       action('↑', '上移', () => move(p.id, -1), index === 0).dataset.move = '-1'; action('↓', '下移', () => move(p.id, 1), index === rows.length - 1).dataset.move = '1';
       action('移除', '移除', () => { const at = settings.profiles.indexOf(p); removed.push({ profile: structuredClone(p), index: at }); settings.profiles.splice(at, 1); tell(`已移除“${p.name}”，保存列表后生效。`); render(); });
       row.append(toggleLabel, rank, mark, identity, tags, state, actions); list.append(row);
@@ -147,6 +159,10 @@ export function mountApiSettings(root: HTMLElement): () => void {
     undo.hidden = !removed.length; undo.disabled = Boolean(busy); retry.disabled = Boolean(busy);
     status.textContent = busy === 'load' ? '正在读取模型…' : !loaded ? '模型读取失败，请重新读取。' : dirty ? '有未保存更改，保存后生效。' : settings.profiles.length ? '模型列表已保存' : '尚未接入模型';
     status.dataset.dirty = String(dirty); root.setAttribute('aria-busy', String(Boolean(busy)));
+    const repairButton = get<HTMLButtonElement>('.repair-deepseek');
+    repairButton.hidden = !dialog.open || !current() || !needsDeepSeekRepair(current()!.config);
+    get<HTMLElement>('.model-id-help').textContent = repairButton.hidden ? '模型 ID 按填写内容原样发送。'
+      : '官方接口应填写 deepseek-flash，当前版本 ID 会导致调用失败。修正会保留 Key、地址与优先级。';
   }
   async function saveSettings() {
     if (busy || !loaded || disposed) return; capture();
@@ -184,17 +200,20 @@ export function mountApiSettings(root: HTMLElement): () => void {
     if (busy || !current()) return;
     // Applying a preset never moves another model's key to a new endpoint.
     const p = API_PRESETS.find(p => p.id === preset.value)!; name.value = p.name; endpoint.value = p.endpoint; model.value = p.model; images.checked = p.images; key.value = ''; key.type = 'password'; reveal.textContent = '显示'; reveal.setAttribute('aria-pressed', 'false');
+    preserveEndpoint.checked = false;
     capture(); inspectEndpoint(); render(); tell('已应用预设，请填写对应 Key。'); key.focus();
   };
   for (const b of root.querySelectorAll<HTMLButtonElement>('[data-preset]')) b.onclick = () => add(b.dataset.preset, b);
   const addButton = get<HTMLButtonElement>('.add-model'); addButton.onclick = () => add(undefined, addButton);
   save.onclick = () => { void saveSettings(); }; form.onsubmit = event => { event.preventDefault(); void saveSettings(); };
   test.onclick = () => { void testProfile(selected); };
+  get<HTMLButtonElement>('.repair-deepseek').onclick = () => { const p = current(); if (p && !busy) { capture(); repair(p); } };
   const cancel = () => { if (!busy) endEditor(true); };
   get<HTMLButtonElement>('.cancel-model').onclick = cancel; get<HTMLButtonElement>('.close-model').onclick = cancel;
   dialog.addEventListener('cancel', event => { event.preventDefault(); cancel(); });
-  form.addEventListener('input', event => { if (event.target === preset) return; capture(); inspectEndpoint(); editorFeedback.textContent = ''; render(); });
-  endpoint.addEventListener('blur', () => { if (inspectEndpoint(true)) { endpoint.value = normalizeApiEndpoint(endpoint.value); capture(); render(); } });
+  form.addEventListener('input', event => { if (event.target === preset || event.target === preserveEndpoint) return; capture(); inspectEndpoint(); editorFeedback.textContent = ''; render(); });
+  preserveEndpoint.addEventListener('change', () => { capture(); inspectEndpoint(); render(); });
+  endpoint.addEventListener('blur', () => { inspectEndpoint(true); });
   reveal.onclick = () => { const visible = key.type === 'password'; key.type = visible ? 'text' : 'password'; reveal.textContent = visible ? '隐藏' : '显示'; reveal.setAttribute('aria-pressed', String(visible)); };
   undo.onclick = () => { if (busy) return; const item = removed.pop(); if (!item) return; settings.profiles.splice(Math.min(item.index, settings.profiles.length), 0, item.profile); render(); tell('已撤销移除，保存列表后生效。'); };
   retry.onclick = () => { void load(); }; void load();

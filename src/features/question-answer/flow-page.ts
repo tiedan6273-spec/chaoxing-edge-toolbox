@@ -1,6 +1,7 @@
 import { assessmentSceneFromUrl } from '../../platform/assessment-routes';
 import { visible, readQuestionControl, type PageInspection } from './adapters/chaoxing';
 import type { AnswerPageCommand, AnswerPageResult, PaperFlowInfo } from './types';
+import { beginSave, confirmSave } from './save-receipt';
 
 const saved = new WeakMap<Document, string>();
 const clean = (text: string | null) => (text ?? '').replace(/\s+/g, '').trim();
@@ -67,12 +68,21 @@ export async function handlePaperFlow(win: Window, command: Extract<AnswerPageCo
     if (!flow.canSave || !command.expected?.length) throw new Error('当前页没有已核实的草稿保存入口，或题目未完整填写。');
     const before = notifications(win); const button = nativeSave(win.document)!;
     if (button instanceof constructors.HTMLButtonElement && button.type === 'submit') throw new Error('保存入口会提交表单，需人工核实，未点击。');
-    verify(); button.click(); const until = Date.now() + 6000;
+    verify();
+    const receipt = JSON.stringify(['flow', command.scopeKey, flow.attemptKey, flow.pageKey, command.expected]);
+    const proof = JSON.stringify([flow.attemptKey, flow.pageKey, command.expected]);
+    if (beginSave(win.document, receipt) === 'saved') {
+      saved.set(win.document, proof);
+      return { ok: true, outcome: 'saved', flow };
+    }
+    saved.delete(win.document);
+    button.click(); const until = Date.now() + 6000;
     while (Date.now() < until) {
       verify();
       for (const [element, text] of notifications(win)) {
         if (before.get(element) !== text && /^(?:答案|草稿)?(?:保存成功|已保存|暂存成功)[！!。]?$/.test(text)) {
-          saved.set(win.document, JSON.stringify([flow.attemptKey, flow.pageKey, command.expected])); return { ok: true, outcome: 'saved', flow };
+          confirmSave(win.document, receipt);
+          saved.set(win.document, proof); return { ok: true, outcome: 'saved', flow };
         }
       }
       await new Promise(resolve => win.setTimeout(resolve, 80));

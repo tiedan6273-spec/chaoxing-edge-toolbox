@@ -1,6 +1,6 @@
 {
   "name": "chaoxing-edge-toolbox",
-  "version": "0.4.1",
+  "version": "0.4.7",
   "private": true,
   "description": "按功能组织的学习通 Edge 工具箱：允许粘贴、题目提取、简答题 AI 作答与章节学习",
   "type": "module",
@@ -12,6 +12,7 @@
     "dev": "node scripts/build.mjs --watch",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
+    "smoke": "node --import tsx --test --test-name-pattern=\"^(endpoint completion only expands roots, version segments and unfinished chat paths|late SPA mounts and discovery invalidation recover within one user click and one provider call|正式版根据版本号与安装包状态展示，拒绝错仓库与非正式版)$\" tests/api-endpoint-usage.test.ts tests/review-recovery.test.ts tests/update-release.test.ts",
     "test": "node --import tsx --test tests/*.test.ts",
     "check": "npm run typecheck && npm run lint && npm test && npm run build",
     "package": "npm run check && node scripts/package.mjs"

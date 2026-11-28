@@ -135,7 +135,7 @@ export async function resolveQuestionReview(
   onProgress: (text: string) => void,
   onStatus: (text: string) => void = onProgress,
 ): ReturnType<typeof generateQuestionReview> {
-  await requireAnswerEnabled(true);
+  await requireAnswerEnabled(true, 'ai-answer');
   if (signal.aborted) throw new QuestionGenerationError('已取消整卷复检。');
   const config = await requireApiConfig(request.items.some(item => item.images.length > 0)).catch(() => {
     throw new QuestionGenerationError('AI 配置不可用，请在设置页检查接口、模型和域名授权。');

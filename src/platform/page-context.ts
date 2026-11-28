@@ -3,12 +3,12 @@ import { isChapterStudyUrl } from '../features/chapter-study/adapters/chapter';
 import { getPlatform } from '../shared/sites';
 import { assessmentSceneFromUrl } from './assessment-routes';
 import { readZjoocRoute } from '../features/zjooc-study/adapters/page';
-import { isZjoocReviewDocument } from './zjooc-review';
+import { assessmentSceneFromDocument } from './assessment-document';
 
 export type PageContext = 'chapter' | 'homework' | 'exam' | 'think-ladder' | 'generic';
 
-const PAGE_MARKERS = '#coursetree, #fanyaMarking, #submitForm, #realApp, #chatScroll, .questionLi, .question-item, .questiono-item, .subject-item, [data-question-id], input[name="workAnswerId"], iframe';
-const PAGE_IDS = new Set(['coursetree', 'fanyaMarking', 'submitForm', 'realApp', 'chatScroll']);
+const PAGE_MARKERS = '#coursetree, #fanyaMarking, #submitForm, #submitTest, #realApp, #chatScroll, .questionLi, .question-item, .questiono-item, .subject-item, .exam-question, .exam-paper, .exam-content, main.common_look, [data-question-id], input[name="workAnswerId"], iframe';
+const PAGE_IDS = new Set(['coursetree', 'fanyaMarking', 'submitForm', 'submitTest', 'realApp', 'chatScroll']);
 
 function isEditorContent(element: Element): boolean {
   return Boolean(element.closest('.edui-editor-iframeholder'));
@@ -17,7 +17,7 @@ function isEditorContent(element: Element): boolean {
 function containsPageMarker(node: Node): boolean {
   if (node.nodeType !== 1) return false;
   const element = node as Element;
-  if (isEditorContent(element)) return false;
+  if (isEditorContent(element) || element.closest('[data-cx-toolbox],#cx-toolbox-root')) return false;
   return element.matches(PAGE_MARKERS) || Array.from(element.querySelectorAll(PAGE_MARKERS)).some((marker) => !isEditorContent(marker));
 }
 
@@ -31,9 +31,10 @@ function changesPageStructure(record: MutationRecord): boolean {
   if (isEditorContent(target)) return false;
   switch (record.attributeName) {
     case 'src': return target.tagName === 'IFRAME';
-    case 'action': return target.matches('form#submitForm');
+    case 'action': return target.matches('form#submitForm,form#submitTest');
     case 'id': return PAGE_IDS.has(target.id) || PAGE_IDS.has(record.oldValue ?? '');
-    case 'class': return target.classList.contains('questionLi') !== (record.oldValue ?? '').split(/\s+/).includes('questionLi');
+    case 'hidden': case 'aria-hidden': case 'style': return containsPageMarker(target);
+    case 'class': return containsPageMarker(target) || /(?:questionLi|question-item|questiono-item|subject-item|exam-question|exam-paper|exam-content|common_look)/.test(record.oldValue ?? '');
     case 'name': return target.tagName === 'INPUT' && (target.getAttribute('name') === 'workAnswerId' || record.oldValue === 'workAnswerId');
     default: return false;
   }
@@ -62,16 +63,13 @@ export function readPageContext(doc: Document): PageContext {
     if (visited.has(current) || depth > 3) return 'generic';
     visited.add(current);
     const href = current.location?.href ?? current.URL;
-    if (getPlatform(href)?.id === 'zjooc' && isZjoocReviewDocument(current)) return 'exam';
+    const assessment = assessmentSceneFromDocument(current);
+    if (getPlatform(href)?.id === 'zjooc' && assessment) return assessment;
     const route = pageContextFromUrl(href);
     if (route !== 'generic') return route;
-    if (getPlatform(href)?.id === 'zjooc') return 'generic';
     // The chapter shell owns embedded work routes, including its chapter quiz.
     if (current.querySelector('#coursetree') && current.querySelector('iframe#iframe')) return 'chapter';
-    const workForm = current.querySelector<HTMLFormElement>('form#submitForm');
-    if (workForm && isExamUrl(workForm.action)) return 'exam';
-    if (current.querySelector('#fanyaMarking .questionLi, #submitForm input[name="workAnswerId"]')) return 'homework';
-    if (workForm && isHomeworkUrl(workForm.action)) return 'homework';
+    if (assessment) return assessment;
     for (const frame of current.querySelectorAll<HTMLIFrameElement>('iframe')) {
       if (isEditorContent(frame)) continue;
       const src = frame.getAttribute('src');
@@ -125,7 +123,7 @@ export function observePageContext(doc: Document, changed: (context: PageContext
       currentDocuments.add(current);
       if (!observers.has(current)) {
         const observer = new MutationObserver((records) => { if (records.some(changesPageStructure)) schedule(); });
-        observer.observe(current, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['src', 'action', 'class', 'id', 'name'] });
+        observer.observe(current, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['src', 'action', 'class', 'id', 'name', 'hidden', 'aria-hidden', 'style'] });
         observers.set(current, observer);
         current.addEventListener('load', onLoad, true);
       }

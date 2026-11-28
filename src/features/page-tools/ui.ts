@@ -32,7 +32,7 @@ export function createPageToolsView(dependencies: WorkspaceContext): WorkspaceVi
   const root = document.createElement('section');
   root.className = 'page-tools-workspace';
   const scene = readPageContext(document);
-  const answer = dependencies.questionAnswer && (scene === 'homework' || scene === 'exam')
+  const answer = dependencies.questionAnswer
     ? createQuestionAnswerView({ answer: dependencies.questionAnswer, openSettings: dependencies.openSettings, title: pageToolsTitle(scene) }) : undefined;
   const tools = getPlatform(location.href)?.id === 'chaoxing' ? createSceneToolsView(dependencies, { includeExtraction: !answer }) : undefined;
   if (answer) root.append(answer.element);

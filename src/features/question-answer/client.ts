@@ -2,7 +2,7 @@ import { bridgeMessage, type BridgeMessage, type PageBridge } from '../../shared
 import { requestExtension } from '../../core/extension-rpc';
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
 import type { AnswerFrameSnapshot } from './background';
-import { isAnswerPageCommand, isAnswerPageResult } from './protocol';
+import { isAnswerPageCommand, isAnswerPageResult, isQuestionPageSnapshot } from './protocol';
 import { canUseQuestionAnswerOperation } from './permissions';
 import { observeQuestionStructure } from './structure';
 import { isQuestionReviewResult, type QuestionReviewRequest, type QuestionReviewResult } from './review';
@@ -33,7 +33,8 @@ const cancelled = () => new DOMException('答题已暂停。', 'AbortError');
 /** A dead extension port throws English Chrome text; never show that to the page. */
 const portGone = (error: unknown): boolean => error instanceof Error
   && /disconnected port|message port closed|extension context invalidated|receiving end does not exist/i.test(error.message);
-const connectionLost = (): Error => new Error('扩展后台连接已断开（常见于扩展更新或后台重启）。请刷新本页后重试。');
+class AnswerConnectionError extends Error {}
+const connectionLost = (): Error => new Error('扩展已更新或页面连接已失效。请先在平台保存答案，再刷新页面加载新版插件。');
 
 /** One isolated client per frame; only the top client exposes queue dispatch in its UI. */
 export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () => Settings | undefined, win?: Window) {
@@ -64,7 +65,7 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
   };
   const lostConnection = (current: chrome.runtime.Port) => {
     if (port !== current) return;
-    disconnect(new Error('答题连接已断开，已暂停；请重新开始。'));
+    disconnect(new AnswerConnectionError('答题连接已断开，已暂停；请点击“识别当前页”重建连接。'));
     if (!disposed && !suspended) reconnect = setTimeout(() => {
       reconnect = undefined;
       try { connect(); } catch { /* A reloaded extension requires a fresh page. */ }
@@ -77,7 +78,7 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
     clearTimeout(reconnect); reconnect = undefined;
     let current: chrome.runtime.Port;
     try { current = chrome.runtime.connect({ name: ANSWER_FRAME_PORT }); }
-    catch { throw connectionLost(); }
+    catch (error) { if (portGone(error) && !/extension context invalidated/i.test((error as Error).message)) throw new AnswerConnectionError('答题连接暂时中断，请重新识别当前页。'); throw connectionLost(); }
     port = current;
     const send = (message: Record<string, unknown>) => {
       try { current.postMessage(message); } catch { lostConnection(current); }
@@ -99,7 +100,11 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
           return;
         }
         pageOwners.set(value.id, current);
-        bridge.send(bridgeMessage({ kind: 'answer-command', requestId: value.id, command: value.command }));
+        try { bridge.send(bridgeMessage({ kind: 'answer-command', requestId: value.id, command: value.command })); }
+        catch {
+          pageOwners.delete(value.id);
+          send({ kind: 'page-result', id: value.id, result: { ok: false, error: '题目页面连接异常，请点击“识别当前页”重试；若扩展刚更新，请在平台保存答案后刷新页面。' } });
+        }
       }
     });
     current.onDisconnect.addListener(() => {
@@ -120,14 +125,32 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
     catch (error) {
       pending.delete(id); cleanup();
       const current = port;
-      if (current && portGone(error)) { lostConnection(current); reject(connectionLost()); return; }
+      if (current && portGone(error)) { lostConnection(current); reject(new AnswerConnectionError('答题连接已断开，请重新识别当前页。')); return; }
       reject(error);
     }
   });
   const runtime: AnswerRuntime = {
     scan: async signal => {
       if (!canUseQuestionAnswerOperation(getSettings(), 'scan')) throw new Error('请先开启题目提取或批量答题。');
-      return await call('scan', {}, signal) as AnswerFrameSnapshot[];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const frames = await call('scan', {}, signal);
+          if (!Array.isArray(frames) || frames.length > 300 || !frames.every(frame => frame && Number.isSafeInteger(frame.frameId)
+            && frame.frameId >= 0 && (frame.documentId === undefined || typeof frame.documentId === 'string') && isQuestionPageSnapshot(frame.snapshot))) {
+            throw new Error('题目扫描返回的数据格式异常，请重新识别当前页。');
+          }
+          return frames as AnswerFrameSnapshot[];
+        } catch (error) {
+          if (attempt || !(error instanceof AnswerConnectionError) || signal.aborted || disposed || suspended) throw error;
+          // Retry only a read-only scan, never an AI request, write, save or submit.
+          await new Promise<void>((resolve, reject) => {
+            const abort = () => { clearTimeout(timer); reject(cancelled()); };
+            const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, 250);
+            signal.addEventListener('abort', abort, { once: true });
+            if (signal.aborted) { signal.removeEventListener('abort', abort); abort(); }
+          });
+        }
+      }
     },
     page: async (target, command, signal, localProof) => {
       if (!canUseQuestionAnswerOperation(getSettings(), command.action)) {
@@ -156,7 +179,7 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
   };
   win?.addEventListener('pagehide', onHide);
   win?.addEventListener('pageshow', onShow);
-  connect();
+  try { connect(); } catch { /* Keep the UI available so an explicit scan can retry/report the connection. */ }
   const stopObserving = win ? observeQuestionStructure(win.document, () => {
     if (disposed || suspended || !port) return;
     try { port.postMessage({ kind: 'invalidate', id: crypto.randomUUID() }); } catch { /* A later explicit refresh reports connection loss. */ }

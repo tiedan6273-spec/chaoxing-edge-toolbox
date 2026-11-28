@@ -75,7 +75,7 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
 
   function persist(): Promise<void> {
     if (!session) return Promise.resolve();
-    const copy = { ...session, visited: [...session.visited], skipped: [...session.skipped] };
+    const copy = structuredClone(session);
     writes = writes.catch(() => {}).then(() => runtime.writeSession(copy));
     return writes;
   }
@@ -177,7 +177,11 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     const done = new Set<string>();
     let deadline = Date.now() + 15000;
     let emptyReady = 0;
-    let skippedQuiz = false;
+    const quizPrefix = `${JSON.stringify([current.chapterId, assertCurrent(current).activeCardIndex]).slice(0, -1)},`;
+    const priorIncomplete = session?.quizzes?.filter(item => item.key.startsWith(quizPrefix)
+      && (item.outcome?.chapterIncomplete || item.outcome?.status === 'skipped')) ?? [];
+    let skippedQuiz = priorIncomplete.length > 0;
+    for (const item of priorIncomplete) recordSkip(`${title}：章节测验（${item.outcome?.chapterIncomplete ? '已保存、待提交' : '需手动完成'}）`);
     while (true) {
       current.stage = 'scan';
       assertCurrent(current);
@@ -202,13 +206,30 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
         if (target.type === 'chapter-test') {
           current.stage = 'task';
           emit({ phase: 'running', running: true, message: '正在检查章节测验处理方式。', taskType: target.type });
-          const outcome = await handleChapterTest(target, { runId: current.runId, signal, preferences: { ...preferences }, startedByUser: session?.startedByUser === true });
+          const activeSession = session!;
+          const page = assertCurrent(current);
+          const key = JSON.stringify([current.chapterId, page.activeCardIndex, target.jobId || target.key]);
+          const quizzes = activeSession.quizzes ??= [];
+          let attempt = quizzes.find(item => item.key === key);
+          if (attempt && !attempt.outcome) throw new Attention('上次章节测验处理被页面刷新中断，保存结果尚未确认。请先核对页面；点击继续将重试该测验。');
+          if (!attempt) {
+            if (quizzes.length >= 5000) throw new Attention('本轮测验记录已达上限，请手动完成剩余测验。');
+            attempt = { key };
+            quizzes.push(attempt);
+            // Persist intent before side effects, so reload cannot silently retry a save.
+            await persist();
+            assertCurrent(current);
+            const outcome = await handleChapterTest(target, { runId: current.runId, signal, preferences: { ...preferences }, startedByUser: activeSession.startedByUser === true });
+            if (session === activeSession) {
+              attempt.outcome = { ...outcome, message: outcome.message.slice(0, 500) };
+              await persist();
+            }
+          }
+          const outcome = attempt.outcome!;
+          // Keep the outcome before checking a replaced frame. Never discard attention.
+          if (outcome.status === 'attention') throw new Attention(outcome.message || '当前章节测验需要手动处理。');
           assertCurrent(current);
           deadline = Date.now() + 15000;
-          const live = await runtime.scan(signal);
-          assertCurrent(current);
-          if (!live.targets.some(value => targetIdentity(value) === targetIdentity(target))) { current.stage = 'scan'; break; }
-          if (outcome.status === 'attention') throw new Attention(outcome.message || '当前章节测验需要手动处理。');
           if (outcome.status === 'skipped') {
             skippedQuiz = true;
             recordSkip(`${title}：${target.title || '章节测验'}（需手动完成）`);
@@ -370,13 +391,17 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     if (!session || session.courseKey !== page.courseKey || freshStart) {
       const restored = freshStart ? undefined : await runtime.readSession(page.courseKey);
       if (disposed || pageHidden || revision !== evaluation || worker || !isEnabled()) return;
-      session = restored?.courseKey === page.courseKey ? { ...restored, visited: [...restored.visited], skipped: [...restored.skipped] } : newSession(page);
+      session = restored?.courseKey === page.courseKey ? structuredClone(restored) : newSession(page);
       session.startMode ??= preferences.startMode;
       isNew = !restored;
       freshStart = false;
     }
     if (userStartRequested) { session.startedByUser = true; userStartRequested = false; }
-    if (explicitResume) { session.paused = false; session.finished = false; locallyPaused = false; explicitResume = false; }
+    if (explicitResume) {
+      // Only a deliberate Continue may retry an interrupted/failed quiz.
+      session.quizzes = session.quizzes?.filter(item => item.outcome && item.outcome.status !== 'attention');
+      session.paused = false; session.finished = false; locallyPaused = false; explicitResume = false;
+    }
     if (locallyPaused) session.paused = true;
     if (session.paused) { emit({ phase: 'paused', running: false, message: '章节学习已暂停，点击继续可恢复。', taskType: undefined }); return; }
     if (session.finished) { emit({ phase: 'complete', running: false, message: '本轮学习已结束。', taskType: undefined }); return; }

@@ -1,10 +1,11 @@
 import type { WorkspaceView } from '../workspace-registry';
 import type { ApplicableAnswer, QuestionAnswerController, QuestionAnswerState, QuestionSnapshot, QuestionTarget } from '../question-answer/types';
+import { findZjoocReviewedPaper, readZjoocReviewedQuestions } from '../question-answer/adapters/zjooc';
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
 import { clearLocalBank, readLocalBank, saveLocalBank } from '../local-question-bank/client';
-import { matchLocalBank } from '../local-question-bank/matching';
+import { localQuestionContentKey, matchLocalBank } from '../local-question-bank/matching';
 import { subscribeLibraries } from '../local-question-bank/library-client';
-import { canExportQuestion, createAnswerBatch, parseExchangePack, resolveAnswerPack } from './protocol';
+import { canExportQuestion, createAnswerBatch, parseExchangePack, resolveAnswerPack, sanitizeBankEntry, serializeBankPack } from './protocol';
 import { buildAnswerPrompt, buildBankPrompt } from './prompt';
 import type { AnswerBatch, BankEntry } from './types';
 
@@ -20,7 +21,7 @@ interface Dependencies {
 interface Preview {
   answers: Array<{ target: QuestionTarget; answer: ApplicableAnswer }>;
   entries: BankEntry[];
-  source: 'import' | 'local-bank';
+  source: 'import' | 'local-bank' | 'reviewed-page';
   identity: string;
   stored: boolean;
   summary: string;
@@ -106,7 +107,8 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
   const bankActions = element('div', 'answer-exchange-actions');
   const match = button('匹配当前题目', 'match-bank');
   const clear = button('清空本地题库', 'clear-bank');
-  bankActions.append(match, clear);
+  const extract = button('提取当前页题库', 'extract-bank');
+  bankActions.append(match, extract, clear);
   bankLine.append(bankCount, bankActions);
   const confirmation = element('div', 'answer-exchange-confirm');
   confirmation.hidden = true;
@@ -122,7 +124,8 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
   const apply = button('填写已匹配答案', 'apply');
   apply.classList.add('primary');
   const store = button('确认存入本地题库', 'store');
-  previewActions.append(apply, store);
+  const copyPack = button('复制题库 JSON', 'copy-bank-json');
+  previewActions.append(apply, copyPack, store);
   preview.append(summary, rows, previewActions);
   const status = element('p', 'answer-exchange-status');
   status.setAttribute('role', 'status');
@@ -163,12 +166,17 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
     input.disabled = file.disabled = !ready;
     parseFill.disabled = parse.disabled = !ready || !input.value.trim();
     match.disabled = !currentQuestions();
+    extract.hidden = !findZjoocReviewedPaper(document);
+    extract.disabled = !ready;
     clear.disabled = !ready || count === 0;
     confirmClear.disabled = cancelClear.disabled = !ready;
     fileLabel.dataset.disabled = String(!ready);
     bankCount.textContent = count === undefined ? '本地题库：待读取' : `本地题库：${count} 条`;
     preview.hidden = !pending;
     apply.disabled = !currentQuestions() || !pending?.answers.length || pending.identity !== identity || !dependencies.controller.applyImportedAnswers;
+    apply.hidden = pending?.source === 'reviewed-page';
+    copyPack.hidden = pending?.source !== 'reviewed-page';
+    copyPack.disabled = !ready || !pending?.entries.length;
     store.disabled = !ready || !pending?.entries.length || pending.stored;
     store.hidden = pending?.source === 'local-bank';
     if (!ready) confirmation.hidden = true;
@@ -189,7 +197,7 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
     render();
   }
   function resetPreview(): void { pending = undefined; rows.replaceChildren(); summary.textContent = ''; }
-  function bankPreview(entries: BankEntry[], source: Preview['source']): Preview {
+  function bankPreview(entries: BankEntry[], source: 'import' | 'local-bank'): Preview {
     const answers: Preview['answers'] = [];
     const details: Preview['rows'] = source === 'import' ? entries.map((entry, index) => ({
       title: `待存条目 ${index + 1} · ${entry.question.stem.slice(0, 45)}`,
@@ -210,8 +218,24 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
     return { answers, entries, source, identity, stored: source === 'local-bank', rows: details,
       summary: `${source === 'local-bank' ? '本地题库' : '导入题库'} ${entries.length} 条；当前 ${state.rows.length} 题，可填写 ${answers.length} 题，冲突 ${conflicts} 题${readOnly ? `，只读 ${readOnly} 题` : ''}。${state.rows.length ? '请核对后填写。' : '可先展开核对全部条目，确认存入后再读取页面题目。'}` };
   }
+  function extractPageBank(): void {
+    if (!available()) return;
+    ++revision;
+    const result = readZjoocReviewedQuestions(document);
+    const entries = result.entries.filter(({ question }) => canExportQuestion(question) && localQuestionContentKey(question)).map(sanitizeBankEntry);
+    confirmation.hidden = fallback.hidden = true;
+    fallback.value = '';
+    status.textContent = '';
+    showPreview({ answers: [], entries, source: 'reviewed-page', identity, stored: false,
+      rows: entries.map(({ question, answer }, index) => ({
+        title: `${index + 1}. ${question.stem.slice(0, 45)}`, collapsible: true,
+        message: `${questionText(question)}\n\n页面满分答案：${answerText(question, answer)}`,
+      })),
+      summary: `页面满分答案 · 共 ${result.total} 题，可导入 ${entries.length} 题，跳过 ${result.total - entries.length} 题。`,
+    });
+  }
   function applyPreview(): void {
-    if (!currentQuestions() || !pending?.answers.length || pending.identity !== identity
+    if (!currentQuestions() || !pending?.answers.length || pending.source === 'reviewed-page' || pending.identity !== identity
         || !dependencies.controller.applyImportedAnswers) {
       tell('没有找到可填入的当前题目答案，请仅解析预览后逐题核对。');
       return;
@@ -221,7 +245,7 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
     busy = true;
     tell(`正在填入 ${selected.answers.length} 道已匹配答案…`);
     render();
-    void dependencies.controller.applyImportedAnswers(structuredClone(selected.answers), selected.source).then(() => {
+    void dependencies.controller.applyImportedAnswers(structuredClone(selected.answers), pending.source).then(() => {
       if (!disposed && current === revision) tell('已自动填入匹配答案，请检查页面后手动提交；已有答案保留。');
     }).catch(error => {
       if (current === revision) tell(error instanceof Error ? error.message : '填写失败，请重新核对题目。', true);
@@ -268,18 +292,22 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
     } catch (error) { tell(error instanceof Error ? error.message : '无法解析导入内容，请检查 JSON 格式。', true); }
     render();
   }
-  async function copyPrompt(answerMode: boolean): Promise<void> {
-    if (!available() || (answerMode && !currentQuestions())) return;
+  async function copyExchange(mode: 'answers' | 'bank' | 'reviewed'): Promise<void> {
+    if (!available() || (mode === 'answers' && !currentQuestions())) return;
     const current = ++revision;
     let text: string;
     let copiedMessage: string;
     try {
-      if (answerMode) {
+      if (mode === 'answers') {
         batch = createAnswerBatch(state.rows.map(row => row.target));
         text = buildAnswerPrompt(batch);
         const skipped = state.rows.length - batch.items.length;
         copiedMessage = `已复制当前 ${batch.items.length} 道完整题目及答题提示词${skipped ? `；已跳过 ${skipped} 道图片、缺字或暂不支持的题目` : ''}。请把 AI 返回的 JSON 粘贴回来。`;
         resetPreview();
+      } else if (mode === 'reviewed') {
+        if (pending?.source !== 'reviewed-page') return;
+        text = serializeBankPack(pending.entries);
+        copiedMessage = `已复制 ${pending.entries.length} 条题库记录。`;
       } else {
         text = buildBankPrompt();
         copiedMessage = '已复制题库生成提示词；请连同题目资料发给 AI。';
@@ -288,7 +316,8 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
     busy = true;
     fallback.hidden = true;
     fallback.value = '';
-    tell('正在复制提示词…');
+    const label = mode === 'reviewed' ? '题库 JSON' : '提示词';
+    tell(`正在复制${label}…`);
     render();
     try {
       await navigator.clipboard.writeText(text);
@@ -296,10 +325,11 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
     } catch {
       if (!disposed && current === revision) {
         fallback.value = text;
+        fallback.setAttribute('aria-label', mode === 'reviewed' ? '待手动复制的题库 JSON' : '待手动复制的全部题目与提示词');
         fallback.hidden = false;
         fallback.focus();
         fallback.select();
-        tell(`无法自动复制，请按 Ctrl+C 复制下方已选提示词。${answerMode ? '图片、缺字和暂不支持的题目已跳过。' : ''}`);
+        tell(`无法自动复制，请按 Ctrl+C 复制下方已选${label}。${mode === 'answers' ? '图片、缺字和暂不支持的题目已跳过。' : ''}`);
       }
     } finally { if (current === revision) { busy = false; render(); } }
   }
@@ -321,8 +351,10 @@ export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceV
     finally { if (current === revision) { busy = false; render(); } }
   }
 
-  copyAnswers.addEventListener('click', () => { void copyPrompt(true); }, { signal });
-  copyBank.addEventListener('click', () => { void copyPrompt(false); }, { signal });
+  copyAnswers.addEventListener('click', () => { void copyExchange('answers'); }, { signal });
+  copyBank.addEventListener('click', () => { void copyExchange('bank'); }, { signal });
+  copyPack.addEventListener('click', () => { void copyExchange('reviewed'); }, { signal });
+  extract.addEventListener('click', extractPageBank, { signal });
   input.addEventListener('input', () => { if (busy) return; ++revision; resetPreview(); confirmation.hidden = true; status.textContent = ''; render(); }, { signal });
   parse.addEventListener('click', () => { parseInput(false); }, { signal });
   parseFill.addEventListener('click', () => { parseInput(true); }, { signal });

@@ -72,6 +72,10 @@ export function isStudySession(value: unknown): value is StudySession {
       || (value.finished !== undefined && typeof value.finished !== 'boolean')
       || (value.startedByUser !== undefined && typeof value.startedByUser !== 'boolean')
       || (value.startMode !== undefined && value.startMode !== 'first-unfinished' && value.startMode !== 'current-forward')) return false;
+  if (value.quizzes !== undefined && (!Array.isArray(value.quizzes) || value.quizzes.length > 5000
+      || !value.quizzes.every(item => record(item) && short(item.key, 700) && (item.outcome === undefined
+        || record(item.outcome) && ['acted', 'skipped', 'attention'].includes(item.outcome.status as string)
+          && short(item.outcome.message, 500) && (item.outcome.chapterIncomplete === undefined || typeof item.outcome.chapterIncomplete === 'boolean'))))) return false;
   return Array.isArray(value.visited) && value.visited.length <= 5000 && value.visited.every(id => short(id, 100))
     && Array.isArray(value.skipped) && value.skipped.length <= 5000 && value.skipped.every(item => short(item, 500));
 }

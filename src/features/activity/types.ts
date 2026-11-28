@@ -27,13 +27,15 @@ export function readUsage(value: unknown): TokenUsage | undefined {
   if (!value || typeof value !== 'object') return;
   const v = value as Record<string, unknown>;
   const number = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0 && (x as number) <= 1_000_000_000;
-  if (!number(v.prompt_tokens) || !number(v.completion_tokens)) return;
+  const input = v.prompt_tokens ?? v.input_tokens;
+  const output = v.completion_tokens ?? v.output_tokens;
+  if (!number(input) || !number(output)) return;
   const details = v.prompt_tokens_details as { cached_tokens?: unknown } | undefined;
-  const output = v.completion_tokens_details as { reasoning_tokens?: unknown } | undefined;
-  const cached = v.prompt_cache_hit_tokens ?? details?.cached_tokens ?? 0;
-  const reasoning = output?.reasoning_tokens ?? 0;
-  if (!number(cached) || !number(reasoning) || cached > v.prompt_tokens || reasoning > v.completion_tokens) return;
-  return { input: v.prompt_tokens, output: v.completion_tokens, cached, reasoning };
+  const outputDetails = v.completion_tokens_details as { reasoning_tokens?: unknown } | undefined;
+  const cached = v.prompt_cache_hit_tokens ?? details?.cached_tokens ?? v.cache_read_input_tokens ?? 0;
+  const reasoning = outputDetails?.reasoning_tokens ?? v.reasoning_tokens ?? 0;
+  if (!number(cached) || !number(reasoning) || cached > input || reasoning > output) return;
+  return { input, output, cached, reasoning };
 }
 export function usageCost(usage: TokenUsage, pricing: NonNullable<ActivitySettings['pricing']>): number {
   // Reasoning is already included in output; cache hits are part of input.

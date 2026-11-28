@@ -75,7 +75,8 @@ export function parseBridgeData(data: unknown): BridgeMessage | null {
   if (value.kind === 'ready') return { channel: CHANNEL, kind: 'ready' };
   if (typeof value.requestId === 'string' && /^[\w-]{1,100}$/.test(value.requestId)) {
     if (value.kind === 'answer-command' && isAnswerPageCommand(value.command)) return value as unknown as BridgeMessage;
-    if (value.kind === 'answer-result' && isAnswerPageResult(value.result)) return value as unknown as BridgeMessage;
+    if (value.kind === 'answer-result') return isAnswerPageResult(value.result) ? value as unknown as BridgeMessage
+      : bridgeMessage({ kind: 'answer-result', requestId: value.requestId, result: { ok: false, error: '题目页面返回的数据格式异常，请重新识别当前页。' } });
     if (value.kind === 'study-command' && isStudyPageRequest(value.request)) return value as unknown as BridgeMessage;
     if (value.kind === 'study-result' && isStudyPageResult(value.result)) return value as unknown as BridgeMessage;
     if (value.kind === 'study-progress' && isStudyProgress(value.progress)) return value as unknown as BridgeMessage;

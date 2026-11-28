@@ -28,9 +28,10 @@ export function validateConfigBackup(value: unknown): ConfigBackup {
   }
   if (Object.hasOwn(value, 'api')) {
     const api = value.api;
-    if (!object(api) || api.version !== 1 || !only(api, ['version', 'endpoint', 'apiKey', 'model', 'stream', 'supportsImages'])
+    if (!object(api) || api.version !== 1 || !only(api, ['version', 'endpoint', 'apiKey', 'model', 'stream', 'supportsImages', 'preserveEndpoint'])
         || typeof api.endpoint !== 'string' || typeof api.apiKey !== 'string' || typeof api.model !== 'string'
-        || typeof api.stream !== 'boolean' || (api.supportsImages !== undefined && typeof api.supportsImages !== 'boolean')) throw invalid();
+        || typeof api.stream !== 'boolean' || (api.supportsImages !== undefined && typeof api.supportsImages !== 'boolean')
+        || (api.preserveEndpoint !== undefined && typeof api.preserveEndpoint !== 'boolean')) throw invalid();
     backup.api = normalizeApiConfig(api);
     try { validateApiConfig(backup.api); } catch { throw invalid(); }
   }

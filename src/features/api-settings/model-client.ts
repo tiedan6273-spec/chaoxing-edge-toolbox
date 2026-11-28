@@ -1,20 +1,37 @@
 import type { ApiConfig } from './types';
 import { readUsage, type TokenUsage } from '../activity/types';
+import { isOfficialDeepSeek, needsDeepSeekRepair } from './deepseek';
 
 export type ChatContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
 export interface ChatMessage { role: 'system' | 'user'; content: string | ChatContentPart[] }
-export interface ChatCompletionOptions { totalTimeoutMs?: number; onUsage?(usage: TokenUsage): void }
+export interface ChatCompletionOptions { totalTimeoutMs?: number; connectionTest?: boolean; onUsage?(usage: TokenUsage): void }
 
 export class ModelRequestError extends Error {
-  constructor(public readonly code: string, message: string) { super(message); this.name = 'ModelRequestError'; }
+  constructor(public readonly code: string, message: string, public readonly httpStatus?: number) { super(message); this.name = 'ModelRequestError'; }
 }
 
-function statusError(status: number): ModelRequestError {
-  if (status === 401 || status === 403) return new ModelRequestError('auth', 'API 鉴权失败，请检查 Key 和接口访问权限。');
-  if (status === 404) return new ModelRequestError('not-found', '未找到接口或模型，请检查完整地址和模型名称。');
-  if (status === 429) return new ModelRequestError('rate-limit', 'API 限流或额度不足，请稍后手动重试。');
-  if (status >= 500) return new ModelRequestError('server', '模型服务暂时异常，请稍后手动重试。');
-  return new ModelRequestError('request', `模型服务拒绝了请求（HTTP ${status}），请检查接口与模型是否兼容。`);
+async function statusError(response: Response, config: ApiConfig): Promise<ModelRequestError> {
+  const status = response.status;
+  const fail = (code: string, message: string) => new ModelRequestError(code, `${message}（HTTP ${status}）`, status);
+  if (status === 401 || status === 403) return fail('auth', 'API 鉴权失败，请检查该服务商的 API Key 和访问权限');
+  if (status === 402) return fail('balance', 'API 账户余额不足，请在服务商开放平台检查余额');
+  if (status === 429) return fail('rate-limit', 'API 限流或额度不足，请稍后手动重试');
+  if (status >= 500) return fail('server', '模型服务暂时异常，请稍后手动重试');
+  // Classify provider errors without displaying echoed prompts, credentials or arbitrary HTML.
+  let detail = '';
+  try {
+    const body = await response.json();
+    const error = body?.error;
+    detail = [error?.code, error?.type, error?.message].filter(v => typeof v === 'string').join(' ').slice(0, 4096);
+  } catch { /* The status still provides a safe diagnostic. */ }
+  if (needsDeepSeekRepair(config) || /model[_ -]?(?:not[_ -]?(?:found|exist)|invalid)|invalid[_ -]?model|model.{0,40}(?:does not exist|not found|not exist)/i.test(detail)) {
+    return fail('model', isOfficialDeepSeek(config)
+      ? '模型 ID 不受官方接口支持。1017 请使用 deepseek-flash；旧配置可在模型列表点击“修正 ID”后保存'
+      : '服务商不支持这个模型 ID，请按该接口的模型列表填写，第三方模型 ID 不会自动替换');
+  }
+  if (status === 404) return fail('not-found', '未找到接口或模型，请检查完整 Chat Completions 地址和模型 ID');
+  if (status === 422) return fail('parameters', '请求参数与模型不兼容，请核对接口协议');
+  return fail('request', '模型服务拒绝了请求，请检查接口、模型 ID 和参数是否兼容');
 }
 
 function textContent(content: unknown): string {
@@ -55,7 +72,8 @@ export async function requestChatCompletion(
   let receivedResponse = false;
   let usage: TokenUsage | undefined;
   try {
-    const response = await fetch(config.endpoint, {
+    const quickCheck = options.connectionTest === true && isOfficialDeepSeek(config);
+    const send = (includeUsage: boolean) => fetch(config.endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -63,19 +81,27 @@ export async function requestChatCompletion(
         Authorization: `Bearer ${config.apiKey}`,
       },
       body: JSON.stringify({ model: config.model, messages, stream: config.stream,
-        ...(config.stream && new URL(config.endpoint).hostname === 'api.deepseek.com' ? { stream_options: { include_usage: true } } : {}) }),
+        ...(quickCheck ? { thinking: { type: 'disabled' }, max_tokens: 64 } : {}),
+        ...(includeUsage ? { stream_options: { include_usage: true } } : {}) }),
       signal: abort.signal,
       credentials: 'omit',
       cache: 'no-store',
       redirect: 'manual',
       referrerPolicy: 'no-referrer',
     });
+    let response = await send(config.stream);
     receivedResponse = true;
+    if (config.stream && (response.status === 400 || response.status === 422)
+      && /stream_options|include_usage|extra_forbidden|unknown field|unrecognized/i.test(await response.clone().text())) {
+      receivedResponse = false;
+      response = await send(false);
+      receivedResponse = true;
+    }
     clearTimeout(headerTimer);
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
       throw new ModelRequestError('redirect', 'API 接口发生重定向，已停止请求且未向新地址发送 Key。请填写服务商提供的最终 Chat Completions 地址后重新保存。');
     }
-    if (!response.ok) throw statusError(response.status);
+    if (!response.ok) throw await statusError(response, config);
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
     if (!contentType.includes('text/event-stream')) {
       const result = await response.json();

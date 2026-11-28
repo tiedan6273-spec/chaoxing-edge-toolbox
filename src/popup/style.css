@@ -20,6 +20,8 @@ h1 { color: var(--text-title); font-size: 14px; line-height: 1.5; }
 .settings-link:hover { background: var(--tint-bg); border-color: var(--tint-border); }
 
 main { padding: 12px; }
+#update-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; padding: 8px 10px; border: 2px solid var(--comic-ink); border-radius: var(--radius-md); background: var(--comic-yellow); color: var(--text-title); font-weight: 600; }
+#update-notice a { color: var(--primary); }
 .launcher { padding: 14px; background: var(--surface); border: 2px solid var(--comic-ink); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); }
 #page-hint { color: var(--text-title); font-size: 14px; font-weight: 600; }
 .hint { margin-top: 6px; color: var(--text-muted); font-size: 12px; line-height: 1.65; }

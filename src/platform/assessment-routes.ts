@@ -8,7 +8,7 @@ export function assessmentSceneFromUrl(value: string): AssessmentScene | undefin
     const url = new URL(value);
     const platform = getPlatform(value)?.id;
     if (platform === 'chaoxing') {
-      const match = /^\/(?:mooc-ans\/)?(?:mooc2\/)?(exam|work)(?:\/|$)/i.exec(url.pathname);
+      const match = /^\/(?:(?:mooc-ans|exam-ans)\/)?(?:mooc2\/)?(exam|work)(?:\/|$)/i.exec(url.pathname);
       return match?.[1].toLowerCase() === 'exam' ? 'exam' : match ? 'homework' : undefined;
     }
     if (platform !== 'zjooc') return undefined;

@@ -47,9 +47,9 @@ export async function finishUsage(ticket: Awaited<ReturnType<typeof beginUsage>>
     ledger.pending = ledger.pending.filter(id => id !== ticket.id);
     if (usage) {
       ledger.input += usage.input; ledger.output += usage.output; ledger.cached += usage.cached; ledger.reasoning += usage.reasoning;
-    }
-    if (usage && ticket.pricing) ledger.cost += usageCost(usage, ticket.pricing);
-    else ledger.unknown++;
+      if (ticket.pricing) ledger.cost += usageCost(usage, ticket.pricing);
+      else if (usage.input || usage.output || usage.cached || usage.reasoning) ledger.unknown++;
+    } else ledger.unknown++;
     await chrome.storage.local.set({ [USAGE_KEY]: ledger });
   }); } finally { active.delete(ticket.id); }
 }

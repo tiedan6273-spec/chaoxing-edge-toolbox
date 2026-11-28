@@ -105,6 +105,7 @@ export function isAnswerPageResult(value: unknown): value is AnswerPageResult {
     && (value.prepared === undefined || isPreparedQuestion(value.prepared))
     && (value.outcome === undefined || value.outcome === 'saved' || value.outcome === 'submitted')
     && (value.control === undefined || (object(value.control) && typeof value.control.ready === 'boolean'
+      && (value.control.readable === undefined || typeof value.control.readable === 'boolean')
       && typeof value.control.hasContent === 'boolean' && typeof value.control.complete === 'boolean'
       && text(value.control.version, 200000) && isApplicableAnswer(value.control.answer)));
 }

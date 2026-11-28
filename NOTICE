@@ -1,0 +1,13 @@
+学习工具箱（chaoxing-edge-toolbox）
+
+原作者：chenni0828
+原项目仓库：https://github.com/chenni0828/chaoxing-edge-toolbox
+当前二次开发仓库：https://github.com/tiedan6273-spec/chaoxing-edge-toolbox
+
+本项目按 GNU General Public License, Version 3（GPLv3）授权，完整条款见 LICENSE。
+依据 GPLv3 第 7(b) 条，在分发本项目或其修改版本时，应在所分发的材料中保留
+上述原项目名称、原作者署名及原仓库地址。
+
+随包分发的第三方组件适用各自的许可证。fflate 的许可见
+third-party/fflate-LICENSE。PDF.js、Mammoth、MiniSearch、OCR 引擎、
+语言数据及相关资源的许可和归属说明随组件保存在 vendor/ 目录中。

@@ -1,13 +1,17 @@
 import type { ApplicableAnswer, AnswerControlSnapshot, QuestionKind, QuestionOption, QuestionPageSnapshot, QuestionSnapshot } from '../types';
 import { readQuestionTextDetails, type QuestionTextRead } from '../../question-font';
 import { normalizeProgramCode } from '../normalize';
-import { assessmentSceneFromUrl } from '../../../platform/assessment-routes';
+import { assessmentDocumentContext } from '../../../platform/assessment-document';
+import { getDocumentPlatform } from '../../../shared/sites';
 
 export interface AnswerEditor {
   isReady?: boolean | number; iframe?: HTMLIFrameElement; body?: HTMLElement; container?: HTMLElement;
   getContent(): string; setContent(html: string, append?: boolean): void; fireEvent(event: string): void; sync?(): void;
 }
-export interface ChoiceControl { option: QuestionOption; element: HTMLElement; input?: HTMLInputElement; state: Element }
+export interface ChoiceControl {
+  option: QuestionOption; element: HTMLElement; input?: HTMLInputElement; state: Element;
+  readState?(): { selected: boolean; ready: boolean; version: string };
+}
 export interface TextControl { id: string; element: HTMLTextAreaElement | HTMLInputElement; editor?: AnswerEditor; waiting: boolean }
 export interface MatchControl { id: string; element: HTMLSelectElement | HTMLInputElement; options: Array<{ option: QuestionOption; value: string; element: HTMLElement }> }
 export interface ChildControl { id: string; choices: ChoiceControl[] }
@@ -22,7 +26,7 @@ export interface QuestionEntry {
 export interface PageInspection { snapshot: QuestionPageSnapshot; entries: QuestionEntry[] }
 
 const documents = new WeakMap<Document, string>();
-const excluded = 'script,style,noscript,iframe,textarea,input,select,button,[data-cx-toolbox],#cx-toolbox-root,.stem_answer,.stem_answer2,.studentAnswer,.student-answer,.Py_answer,.mark_answer,.answer-analysis,.answerAnalysis,.analysis,.reference-answer,.colorShallow,.question-type,.question-number';
+const excluded = 'script,style,noscript,iframe,textarea,input,select,button,[data-cx-toolbox],#cx-toolbox-root,.stem_answer,.stem_answer2,.studentAnswer,.student-answer,.Py_answer,.mark_answer,.answer-analysis,.answerAnalysis,.analysis,.reference-answer,.colorShallow,.question-type,.question-number,.asFlagBtn';
 
 export function normalizeText(value: string): string {
   return value.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
@@ -112,7 +116,9 @@ function makeChoices(nodes: HTMLElement[], root: Element, images: string[], chil
     const input = inputs.length === 1 ? inputs[0] : undefined;
     let text = questionText(element, images, false, reads);
     const labelElement = state.querySelector('.before,.answerTag,.option-letter');
-    const label = child ? element.getAttribute('data') ?? '' : /^\s*([A-Z])(?:[.．、:：)）]|\s|$)/.exec(labelElement?.textContent ?? text)?.[1] ?? String.fromCharCode(65 + index);
+    const dataLabel = state.querySelector('.saveSingleSelect[data]')?.getAttribute('data') ?? '';
+    const label = child ? element.getAttribute('data') ?? '' : /^[A-Z]$/.test(dataLabel) ? dataLabel
+      : /^\s*([A-Z])(?:[.．、:：)）]|\s|$)/.exec(labelElement?.textContent ?? text)?.[1] ?? String.fromCharCode(65 + index);
     text = text.replace(/^\s*[A-Z][.．、:：)）]\s*/, '').trim();
     if (!text && state.querySelector('.ri')) text = '正确';
     if (!text && state.querySelector('.wr')) text = '错误';
@@ -216,19 +222,40 @@ function programControl(win: Window, root: HTMLElement, qid: string): ProgramCon
   };
 }
 
+function nativeQuestionKind(root: HTMLElement, chapter: boolean): QuestionKind {
+  if (root.querySelector('.reading_answer,.filling_answer,.firstUlList,.secondUlList,.CodeMirror,.ace_editor,.monaco-editor,.proceduralQue')) return 'unsupported';
+  const host = chapter ? 'ul' : '.answerBg';
+  const inputs = [...root.querySelectorAll<HTMLInputElement>(`${host} input[type=radio],${host} input[type=checkbox]`)]
+    .filter(input => visible(input.closest('label,li') ?? input));
+  const textHost = chapter ? 'ul' : '.textDIV,.eidtDiv';
+  const text = textControls(root.ownerDocument.defaultView!, root, chapter);
+  if (inputs.length && text.length) return 'unsupported';
+  if (inputs.length >= 2 && inputs.every(input => input.type === 'checkbox')) return 'multiple';
+  if (inputs.length >= 2 && inputs[0].name && inputs.every(input => input.type === 'radio' && input.name === inputs[0].name)) {
+    const labels = inputs.map(input => normalizeText(input.closest('label,li')?.textContent ?? '').replace(/^[A-Z][.．、:：)）]\s*/, ''));
+    return labels.length === 2 && labels.every(label => /^(?:正确|错误|对|错|是|否|true|false|√|×)$/i.test(label)) ? 'judgement' : 'single';
+  }
+  if (!inputs.length && text.length && root.querySelector(textHost)) return 'completion';
+  return 'unsupported';
+}
+
 function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolean): QuestionEntry {
   const images: string[] = [];
   const reads: TextReads = new Map();
   const typeNodes = Array.from(root.querySelectorAll<HTMLInputElement>('input[id^=answertype],input[name^=type]'));
   const codes = [...new Set(typeNodes.map(node => node.value).filter(value => /^\d+$/.test(value)))];
   let kind = codes.length === 1 ? kindFor(Number(codes[0])) : 'unsupported';
+  // A missing legacy type field is different from conflicting or unsupported metadata.
+  if (!codes.length && typeNodes.every(node => !node.value.trim())) kind = nativeQuestionKind(root, chapter);
   if (chapter && (kind === 'fill' || kind === 'reader')) kind = 'unsupported';
   const title = chapter ? root.querySelector('.Zy_TItle .clearfix') ?? root.querySelector('.Zy_TItle')
-    : root.querySelector('.splitS-left .mark_name,.mark_name');
+    : root.querySelector('.splitS-left .mark_name,.mark_name,.question-title,.questionTitle,.Zy_TItle');
   const number = /^\s*(\d+)[.．、)）]?/.exec(title?.textContent ?? '')?.[1] ?? String(index + 1);
   let stem = title ? questionText(title, images, false, reads).replace(/^\s*\d+[.．、)）]\s*/, '').replace(/^\s*[(（【][^\n)）】]*(?:题|名词解释|完形填空|阅读理解)[^\n)）】]*[)）】]\s*/, '').trim() : '';
   if (kind === 'line') {
-    stem += Array.from(root.querySelectorAll('.firstUlList,.secondUlList'), node => `\n${questionText(node, images, false, reads)}`).join('');
+    const columns = '.firstUlList,.secondUlList,.line_wid_half.fl,.line_wid_half.fr';
+    stem += Array.from(root.querySelectorAll(columns)).filter(node => !node.parentElement?.closest(columns))
+      .map(node => `\n${questionText(node, images, false, reads)}`).join('');
   }
   const sourceId = root.getAttribute('data-question-id') || root.querySelector<HTMLInputElement>('input[name=questionId]')?.value
     || typeNodes[0]?.id.replace(/^answertype/, '') || root.id;
@@ -337,7 +364,7 @@ function chapterFormCensus(doc: Document, entries: QuestionEntry[]): boolean {
   return counted === entries.length;
 }
 
-/** Standalone homework/exam pages must declare the same paper size three independent ways. */
+/** Cross-check declarations with distinct, visible question identities, not DOM count alone. */
 function homeworkExamCensus(doc: Document, entries: QuestionEntry[], paginated: boolean): boolean {
   if (paginated) return false;
   const containers = doc.querySelectorAll('#fanyaMarking');
@@ -349,7 +376,7 @@ function homeworkExamCensus(doc: Document, entries: QuestionEntry[], paginated: 
   const totals = totalNodes
     .flatMap(node => Array.from(normalizeText(node.textContent ?? '').matchAll(/题量\s*[:：]\s*(\d+)/g)))
     .map(match => Number(match[1]));
-  if (totals.length !== 1 || totals[0] !== entries.length) return false;
+  if (totalNodes.length && (totals.length !== 1 || totals[0] !== entries.length)) return false;
 
   const questionNodes = Array.from(container.querySelectorAll<HTMLElement>('.questionLi'));
   if (questionNodes.length !== entries.length || questionNodes.some(node => !visible(node))) return false;
@@ -369,7 +396,18 @@ function homeworkExamCensus(doc: Document, entries: QuestionEntry[], paginated: 
     if (group.length !== Number(match[1])) return false;
     counted += group.length;
   }
-  return counted === totals[0];
+  if (counted !== entries.length) return false;
+  if (totals.length === 1) return true;
+
+  // Current homework leaves questionIds empty and encodes totalQuestionNum.
+  // Its right-hand answer sheet supplies a second, independent list of question IDs.
+  const cards = Array.from(container.querySelectorAll<HTMLElement>('.fanyaMarking_right .topicNumber .topicNumber_list li[id^="answerSheet"]'));
+  if (cards.length !== entries.length || cards.some(card => !visible(card))) return false;
+  return entries.every((entry, index) => entry.root.matches('.questionLi.singleQuesId')
+    && entry.root.closest('.fanyaMarking_left')?.closest('#fanyaMarking') === container
+    && entry.root.getAttribute('data') === entry.sourceId
+    && cards[index].id === `answerSheet${entry.sourceId}` && cards[index].getAttribute('data') === entry.sourceId
+    && normalizeText(cards[index].textContent ?? '') === entry.snapshot.number);
 }
 
 /** This is an observed frame, never a traversal into arbitrary parent/editor documents. */
@@ -378,12 +416,15 @@ export function inspectQuestionPage(win: Window): PageInspection {
   let documentKey = documents.get(doc);
   if (!documentKey) { documentKey = `answer-document:${win.crypto.randomUUID()}`; documents.set(doc, documentKey); }
   const url = new URL(doc.location.href);
-  const allowed = /(^|\.)chaoxing\.com$/.test(url.hostname) && ['http:', 'https:'].includes(url.protocol);
-  const chapter = Boolean(doc.querySelector('.TiMu')) && (Boolean(doc.querySelector('.testTit_status')) || ['jobid', '_jobid', 'knowledgeid', 'knowledgeId'].some(key => url.searchParams.has(key)));
+  const allowed = getDocumentPlatform(win)?.id === 'chaoxing';
+  const context = assessmentDocumentContext(win);
+  const chapter = context.scene !== 'exam' && !doc.querySelector('.questionLi') && Boolean(doc.querySelector('.TiMu'))
+    && (Boolean(doc.querySelector('.testTit_status')) || ['jobid', '_jobid', 'knowledgeid', 'knowledgeId'].some(key => url.searchParams.has(key)));
   const scene: QuestionPageSnapshot['scene'] = !allowed || !isPageVisible(win) ? 'unsupported'
-    : chapter ? 'chapter-test' : assessmentSceneFromUrl(url.href) ?? 'unsupported';
+    : chapter ? 'chapter-test' : context.scene ?? 'unsupported';
   const identityValues = Array.from(doc.querySelectorAll<HTMLInputElement>('input[name=workAnswerId],input[name=workId],input[name=examId],input[name=paperId],input[name=jobid],#workId,#workAnswerId,#paperId')).map(node => [node.name || node.id, node.value]);
-  const scopeKey = signature(JSON.stringify([url.href, identityValues, doc.querySelector<HTMLFormElement>('form#submitForm,form#form1')?.getAttribute('action') ?? '']));
+  const scopeKey = signature(JSON.stringify([url.href, context.documents.map(current => current.URL), identityValues,
+    [...doc.querySelectorAll<HTMLFormElement>('form#submitForm,form#submitTest,form#form1')].map(form => form.getAttribute('action') ?? '')]));
   const roots = scene === 'unsupported' ? [] : Array.from(doc.querySelectorAll<HTMLElement>(chapter ? '.TiMu' : '.questionLi'))
     .filter(root => visible(root) && !root.closest('[data-cx-toolbox],#cx-toolbox-root') && !root.parentElement?.closest(chapter ? '.TiMu' : '.questionLi'));
   const entries = roots.map((root, index) => entryFor(win, root, index, chapter));
@@ -400,8 +441,9 @@ export function inspectQuestionPage(win: Window): PageInspection {
     '.pagination', '.pager', '.layui-laypage', '[class~="pagination"]', '[class~="pager"]',
     '[rel=next]', '[rel=prev]', 'input[name=pageNum]', 'input[name=currentPage]',
   ].join(',')));
-  const allLoaded = !paginated && (idCensus
-    || (chapter && !censusValues.length && chapterFormCensus(doc, entries))
+  const consistentIds = censusValues.length <= 1 && (!censusValues[0] || idCensus);
+  const allLoaded = !paginated && consistentIds && (idCensus
+    || (chapter && !censusValues.some(Boolean) && chapterFormCensus(doc, entries))
     || (['homework', 'exam'].includes(scene) && homeworkExamCensus(doc, entries, paginated)));
   const complete = pageComplete(doc);
   const actionReady = scene === 'chapter-test' && Boolean(doc.querySelector('.testTit_status')) && !complete && entries.length > 0;
@@ -412,6 +454,7 @@ export function inspectQuestionPage(win: Window): PageInspection {
 }
 
 function choiceSelected(choice: ChoiceControl): boolean {
+  if (choice.readState) return choice.readState().selected;
   if (choice.input) return choice.input.checked;
   return [choice.element, choice.state, choice.element.parentElement].some(element => element?.getAttribute('aria-checked') === 'true'
     || Array.from(element?.classList ?? []).some(name => name.startsWith('check_answer') || name === 'is-checked')
@@ -459,19 +502,23 @@ export function readQuestionControl(win: Window, entry: QuestionEntry): AnswerCo
   }
   if (question.kind === 'line') { answer.matches = entry.matches.map(item => item.options.find(option => option.value === item.element.value)?.option.id ?? ''); hasContent = answer.matches.some(Boolean); }
   if (question.kind === 'reader' || question.kind === 'fill') { answer.children = entry.children.map(child => ({ id: child.id, choices: child.choices.filter(choiceSelected).map(item => item.option.id) })); hasContent = answer.children.some(child => child.choices.length > 0); }
-  const blocked = Boolean(entry.readOnly) || pageComplete(win.document) || disabled(entry.root) || !visible(entry.root) || !entry.root.isConnected
+  const uncertainChoices = entry.choices.some(choice => choice.readState?.().ready === false);
+  const blocked = uncertainChoices || Boolean(entry.readOnly) || pageComplete(win.document) || disabled(entry.root) || !visible(entry.root) || !entry.root.isConnected
     || entry.choices.some(choice => disabled(choice.input ?? choice.element))
     || entry.texts.some(item => item.waiting || disabled(item.element) || Boolean(item.editor?.body && disabled(item.editor.body)))
     || entry.matches.some(item => disabled(item.element)) || entry.children.some(child => child.choices.some(choice => disabled(choice.input ?? choice.element)))
     || (question.kind === 'program' && (!entry.program || entry.program.waiting || entry.program.readOnly));
+  const readable = question.supported && !uncertainChoices && visible(entry.root) && entry.root.isConnected
+    && !entry.texts.some(item => item.waiting) && !entry.program?.waiting;
   const ready = question.supported && !blocked;
   const complete = question.kind === 'single' || question.kind === 'judgement' ? answer.choices?.length === 1
     : question.kind === 'multiple' ? Boolean(answer.choices?.length) : question.kind === 'completion' ? Boolean(answer.texts?.length && answer.texts.every(Boolean))
       : question.kind === 'line' ? Boolean(answer.matches?.length && answer.matches.every(Boolean))
         : question.kind === 'program' ? Boolean(programSaved) || Boolean(programCode && programCode !== programTemplate)
           : Boolean(answer.children?.length && answer.children.every(child => child.choices.length === 1));
-  const content = JSON.stringify([answer, entry.texts.map(item => item.editor && !item.waiting ? item.editor.getContent() : item.element.value)]);
+  const content = JSON.stringify([answer, entry.texts.map(item => item.editor && !item.waiting ? item.editor.getContent() : item.element.value),
+    ...(entry.choices.some(choice => choice.readState) ? [entry.choices.map(choice => choice.readState?.().version)] : [])]);
   // Version tracks the answer itself, not incidental DOM churn (CodeMirror cursor, scrollbars, run output).
-  return { ready, version: signature(content), hasContent, complete, answer,
-    ...(!ready ? { error: question.reason || '题目已完成、不可编辑或答题控件未就绪。' } : {}) };
+  return { ready, readable, version: signature(content), hasContent, complete, answer,
+    ...(!ready ? { error: uncertainChoices ? '选项组件状态不一致，请在原页面核对选择后刷新题目。' : question.reason || '题目已完成、不可编辑或答题控件未就绪。' } : {}) };
 }

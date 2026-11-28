@@ -89,6 +89,25 @@ export function sanitizeBankEntry(value: unknown, index = 0): BankEntry {
   return { question: structuredClone(question), answer };
 }
 
+export function exchangeQuestionData(question: QuestionSnapshot) {
+  return {
+    kind: question.kind, stem: question.stem, options: question.options,
+    fields: question.fields, children: question.children, images: question.images,
+    ...(question.program ? { program: question.program } : {}),
+  };
+}
+
+export function serializeBankPack(entries: BankEntry[]): string {
+  if (!entries.length || entries.length > EXCHANGE_MAX_ITEMS) throw new Error(`题库每批可导出 1 至 ${EXCHANGE_MAX_ITEMS} 题。`);
+  const items = entries.map((entry, index) => {
+    const { question, answer } = sanitizeBankEntry(entry, index);
+    return { question: exchangeQuestionData(question), answer };
+  });
+  const text = JSON.stringify({ version: EXCHANGE_VERSION, mode: 'bank', items });
+  if (new TextEncoder().encode(text).byteLength > EXCHANGE_MAX_LENGTH) throw new Error('题库内容过长，请分批导出。');
+  return text;
+}
+
 export function parseExchangePack(text: string): ExchangePack {
   if (text.length > EXCHANGE_MAX_LENGTH) throw new Error('导入内容过长，请分批导入。');
   const source = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1').trim();

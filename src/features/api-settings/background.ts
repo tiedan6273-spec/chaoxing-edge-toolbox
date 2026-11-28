@@ -4,6 +4,8 @@ import { API_SETTINGS_KEY, apiOrigin, emptyApiConfig, normalizeApiConfig, valida
 import { QUESTION_BANK_ORIGIN, QUESTION_BANK_SETTINGS_KEY, normalizeQuestionBankConfig } from '../question-bank/types';
 import { waitForProvider } from '../answer-pacing/background';
 import { PACING_SETTINGS_KEY } from '../answer-pacing/types';
+import { DEEPSEEK_OFFICIAL_MODEL, needsDeepSeekRepair } from './deepseek';
+import { ACTIVITY_SETTINGS, modelPricing } from '../activity/types';
 
 async function releaseApiOrigin(endpoint: string): Promise<void> {
   const origin = apiOrigin(endpoint);
@@ -67,7 +69,23 @@ async function storeSettings(settings: ApiSettings): Promise<void> {
     if (!await chrome.permissions.contains({ origins: [origin] })) throw new Error('请先授权模型列表中的 API 域名。');
   }
   const previous = await readStoredApiSettings();
-  await chrome.storage.local.set({ [API_SETTINGS_KEY]: settings });
+  const repairs = previous.profiles.flatMap(old => {
+    const next = settings.profiles.find(p => p.id === old.id);
+    return needsDeepSeekRepair(old.config) && next?.config.endpoint === old.config.endpoint
+      && next.config.model === DEEPSEEK_OFFICIAL_MODEL ? [{ old: old.config, next: next.config }] : [];
+  });
+  if (repairs.length) {
+    const { activityTransaction, apiIdentity, readActivitySettings } = await import('../activity/usage-background');
+    await activityTransaction(async () => {
+      const activity = await readActivitySettings();
+      for (const pair of repairs) {
+        const identity = await apiIdentity(pair.next);
+        const pricing = modelPricing(activity, await apiIdentity(pair.old));
+        if (pricing && !modelPricing(activity, identity)) (activity.prices ??= {})[identity] = { ...pricing, identity };
+      }
+      await chrome.storage.local.set({ [API_SETTINGS_KEY]: settings, [ACTIVITY_SETTINGS]: activity });
+    });
+  } else await chrome.storage.local.set({ [API_SETTINGS_KEY]: settings });
   const retained = new Set(apiSettingsOrigins(settings));
   for (const p of previous.profiles) {
     try { if (!retained.has(apiOrigin(p.config.endpoint))) await releaseApiOrigin(p.config.endpoint); }
@@ -131,7 +149,7 @@ export const apiSettingsRoutes: BackgroundRoutes = {
         await requestChatCompletion(config, [
           { role: 'system', content: '你正在进行 API 连通性检查，请简短回答。' },
           { role: 'user', content: '请只回复：连接成功。' },
-        ], abort.signal);
+        ], abort.signal, undefined, { connectionTest: true });
         return { message: '连接成功，模型已返回正文。', latencyMs: Date.now() - started };
       } finally { clearInterval(keepAlive); }
     } finally { testing = false; if (activeTest === abort) activeTest = undefined; }

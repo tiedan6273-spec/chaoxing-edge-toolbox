@@ -1,3 +1,4 @@
+// Licensed under GPLv3. See NOTICE for the Section 7(b) attribution terms.
 import { requestExtension } from '../core/extension-rpc';
 import { createAiAnswerController } from '../features/ai-answer/controller';
 import { generateAnswer } from '../features/ai-answer/client';
@@ -99,6 +100,7 @@ function install(): void {
         runtime: answerClient.runtime,
         isEnabled: () => loaded && isFeatureEnabled(settings, 'question-answer'),
         canPreview: () => loaded && canPreviewQuestions(settings),
+        canReview: () => loaded && isFeatureEnabled(settings, 'ai-answer'),
         getSources: getAnswerSourcesStatus,
         saveSource: saveAnswerSource,
         generate: generateQuestionAnswer,
@@ -175,7 +177,7 @@ function install(): void {
     observePageContext(document, context => {
       if (context !== 'chapter' && study?.getState().running) study.stop();
       if (context !== 'chapter' && zjoocStudy?.getState().running) zjoocStudy.stop();
-      if (questionAnswer?.getState().running) questionAnswer.stop();
+      if (questionAnswer?.getState().running && !questionAnswer.getState().reviewing) questionAnswer.stop();
       if (context !== 'think-ladder' && ai?.getState().running) ai.stop();
     });
   }

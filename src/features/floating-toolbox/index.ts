@@ -386,7 +386,7 @@ export function installFloatingPanel(dependencies: FloatingPanelDependencies): F
     .flatMap(controller => controller ? [controller.subscribe(renderTask)] : []);
   const unsubscribePage = observePageContext(document, (context) => {
     pageContext = context;
-    activeView = resolveSceneWorkspace(platform.id, pageContext);
+    activeView = resolveSceneWorkspace(platform.id, pageContext, dependencies.questionAnswer?.getState().reviewing ? activeView : undefined);
     render();
     if (!minimized) views.get(activeView)?.refresh?.();
   });

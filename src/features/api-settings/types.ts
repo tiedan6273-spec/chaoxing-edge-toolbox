@@ -8,6 +8,7 @@ export interface ApiConfig {
   model: string;
   stream: boolean;
   supportsImages?: boolean;
+  preserveEndpoint?: boolean;
 }
 
 export interface ApiStatus {
@@ -46,8 +47,16 @@ export function validateApiSettings(value: unknown): asserts value is ApiSetting
       || !Number.isInteger(p.priority) || p.priority < 1 || p.priority > 999 || typeof p.enabled !== 'boolean'
       || !p.config || p.config.version !== 1 || typeof p.config.stream !== 'boolean'
       || typeof p.config.endpoint !== 'string' || typeof p.config.apiKey !== 'string' || typeof p.config.model !== 'string'
-      || (p.config.supportsImages !== undefined && typeof p.config.supportsImages !== 'boolean')) throw new Error('模型名称、优先级或配置无效。');
-    ids.add(p.id); validateApiConfig(normalizeApiConfig(p.config));
+      || (p.config.supportsImages !== undefined && typeof p.config.supportsImages !== 'boolean')
+      || (p.config.preserveEndpoint !== undefined && typeof p.config.preserveEndpoint !== 'boolean')) {
+      throw new Error(`${typeof p?.name === 'string' ? `「${p.name}」：` : ''}模型名称、优先级或配置无效。`);
+    }
+    try { validateApiConfig(normalizeApiConfig(p.config)); }
+    catch (error) {
+      if (error instanceof Error) throw new Error(`「${p.name}」：${error.message}`, { cause: error });
+      throw error;
+    }
+    ids.add(p.id);
   }
 }
 
@@ -65,21 +74,19 @@ export function emptyApiConfig(): ApiConfig {
 }
 
 /** Accept a base URL or a complete endpoint; never add the suffix twice. */
-export function normalizeApiEndpoint(value: string): string {
-  const endpoint = value.trim().replace(/[，。；、,;]+$/u, '');
-  if (!endpoint) return '';
-  try {
-    const url = new URL(endpoint);
-    // Leave invalid settings intact so validation reports them instead of fixing them silently.
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return endpoint;
-    // URL.pathname encodes pasted Chinese punctuation; strip only terminal punctuation.
-    const path = url.pathname.replace(/\/+$/, '')
-      .replace(/(?:%EF%BC%8C|%E3%80%82|%EF%BC%9B|%E3%80%81|%2C|%3B)+$/i, '');
-    url.pathname = path.endsWith('/chat/completions') ? path : `${path}/chat/completions`;
-    return url.href;
-  } catch {
-    return endpoint;
+export function normalizeApiEndpoint(value: string, preserve = false): string {
+  const original = value.trim();
+  const endpoint = original.replace(/(?:[/，。；、,;]|%EF%BC%8C|%E3%80%82|%EF%BC%9B|%E3%80%81|%2C|%3B)+$/iu, '');
+  let url: URL;
+  try { url = new URL(endpoint); } catch { return original; }
+  if (url.protocol !== 'https:' || url.username || url.password || /[?#]/.test(endpoint)) return original;
+  let path = url.pathname.replace(/\/+$/, '');
+  if (!preserve) {
+    if (path.endsWith('/chat')) path += '/completions';
+    else if (!path || /\/v\d+(?:\.\d+)?$/i.test(path)) path += '/chat/completions';
   }
+  url.pathname = path || '/';
+  return url.href;
 }
 
 export function normalizeApiConfig(value: unknown): ApiConfig {
@@ -89,7 +96,8 @@ export function normalizeApiConfig(value: unknown): ApiConfig {
   for (const key of ['endpoint', 'apiKey', 'model'] as const) {
     if (typeof input[key] === 'string') result[key] = input[key].trim();
   }
-  result.endpoint = normalizeApiEndpoint(result.endpoint);
+  if (input.preserveEndpoint === true) result.preserveEndpoint = true;
+  result.endpoint = normalizeApiEndpoint(result.endpoint, result.preserveEndpoint);
   if (typeof input.stream === 'boolean') result.stream = input.stream;
   result.supportsImages = input.supportsImages === true;
   return result;
@@ -99,7 +107,7 @@ export function apiOrigin(endpoint: string): string {
   let url: URL;
   try { url = new URL(endpoint); }
   catch { throw new Error('API 地址无效，请填写以 https:// 开头的基础地址或完整 Chat Completions 地址。'); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.search) {
+  if (url.protocol !== 'https:' || url.username || url.password || /[?#]/.test(endpoint)) {
     throw new Error('API 地址须使用 HTTPS，且不能包含查询参数、账号信息或 # 片段。');
   }
   // Browser host permissions are scoped to scheme/host, not an endpoint port.
