@@ -16,8 +16,10 @@ const docx = (body: string, more: Record<string, Uint8Array> = {}) => zipSync({
 });
 const row = (cells: string[]) => `<w:tr>${cells.map(value => `<w:tc>${p(value)}</w:tc>`).join('')}</w:tr>`;
 
-test('DOCX field table becomes a complete template and preserves Unicode and source text', () => {
-  const result = extractDocxStructure(docx(p('题库名称：表格题库') + `<w:tbl>${row(['题型','题干','选项','答案','解析'])}${row(['单选','x ≤ 3 时，哪项不成立？','A. x &lt; 4\nB. x &gt; 5','B','否定条件必须保留'])}</w:tbl>`), Parser);
+test('smoke DOCX 后台解析保留题库表格、Unicode 和来源预览', () => {
+  const bytes = docx(p('题库名称：表格题库') + `<w:tbl>${row(['题型','题干','选项','答案','解析'])}${row(['单选','x ≤ 3 时，哪项不成立？','A. x &lt; 4\nB. x &gt; 5','B','否定条件必须保留'])}</w:tbl>`);
+  const result = extractDocxStructure(bytes);
+  assert.deepEqual(result, extractDocxStructure(bytes, Parser));
   const draft = parseBankTemplate(result.text, result.locations);
   assert.deepEqual(draft.issues, []); assert.equal(draft.name, '表格题库'); assert.equal(draft.items.length, 1);
   assert.equal(draft.items[0].record.question.stem, 'x ≤ 3 时，哪项不成立？');

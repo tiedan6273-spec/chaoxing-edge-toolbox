@@ -19,6 +19,7 @@ export interface BuildInfo {
   version: string;
   source: 'local' | 'github-actions' | 'github-release';
   commit?: string;
+  dirty?: boolean;
 }
 
 export type UpdateStatus = 'available' | 'up-to-date' | 'local-newer' | 'no-release' | 'error';

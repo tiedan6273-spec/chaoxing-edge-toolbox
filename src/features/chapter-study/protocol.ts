@@ -10,7 +10,7 @@ export const isStudyId = (value: unknown): value is string => typeof value === '
 export function isStudyProgress(value: unknown): value is StudyTaskProgress {
   return record(value) && isStudyId(value.runId) && short(value.taskKey, 300) && isStudyId(value.documentKey)
     && Number.isSafeInteger(value.sequence) && (value.sequence as number) > 0
-    && typeof value.phase === 'string' && ['verification', 'recovering', 'playing', 'manual-play'].includes(value.phase)
+    && typeof value.phase === 'string' && ['verification', 'recovering', 'playing', 'reading', 'manual-play'].includes(value.phase)
     && short(value.message);
 }
 export function progressMatches(progress: StudyTaskProgress, request: StudyPageRequest): boolean {

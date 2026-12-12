@@ -1,26 +1,37 @@
+import { DOMParser as WorkerXmlParser } from '@xmldom/xmldom';
 import { unzipSync, strFromU8 } from 'fflate';
 import type { DocumentExtraction } from './document-types';
 
 export interface DocxExtraction extends DocumentExtraction { images: Array<{ marker: string; bytes: Uint8Array; mime: string }> }
-const local = (e: Element, name: string) => [...e.getElementsByTagName('*')].filter(n => n.localName === name);
-const attr = (e: Element | undefined, name: string) => e?.getAttribute(`w:${name}`) ?? e?.getAttribute(name) ?? '';
-export function extractDocxStructure(bytes: Uint8Array, Parser: typeof DOMParser = DOMParser): DocxExtraction {
+const elements = (e: Document | Element) => Array.from(e.getElementsByTagName('*'));
+const direct = (e: Element) => Array.from(e.childNodes).filter((node): node is Element => node.nodeType === 1);
+const local = (e: Element, name: string) => elements(e).filter(n => n.localName === name);
+const attr = (e: Element | undefined, name: string) => e?.getAttribute(`w:${name}`) || e?.getAttribute(name) || '';
+export function extractDocxStructure(bytes: Uint8Array, Parser?: typeof DOMParser): DocxExtraction {
   let size = 0, count = 0;
   const files = unzipSync(bytes, { filter(file) { size += file.originalSize; count++; if (count > 2000 || file.originalSize > 12_000_000 || size > 40_000_000) throw new Error('DOCX 解压内容过大，请拆分。');
     return /^word\/(document\.xml|numbering\.xml|_rels\/document\.xml\.rels|media\/[^/]+)$/.test(file.name); } });
-  const parse = (name: string) => { const raw = strFromU8(files[name] ?? new Uint8Array()); if (/<!DOCTYPE|<!ENTITY/i.test(raw)) throw new Error('DOCX XML 包含不支持的声明。');
-    const doc = new Parser().parseFromString(raw || '<empty/>', 'application/xml'); if (doc.querySelector('parsererror')) throw new Error('DOCX XML 无法解析。'); return doc; };
+  const parse = (name: string) => {
+    const raw = strFromU8(files[name] ?? new Uint8Array());
+    if (/<!DOCTYPE|<!ENTITY/i.test(raw)) throw new Error('DOCX XML 包含不支持的声明。');
+    let invalid = false;
+    // Workers have no browser DOMParser. Reject recovery from malformed XML as well.
+    const parser = Parser ? new Parser() : new WorkerXmlParser({ errorHandler: () => { invalid = true; } });
+    const doc = parser.parseFromString(raw || '<empty/>', 'application/xml');
+    if (invalid || !doc?.documentElement || doc.getElementsByTagName('parsererror').length) throw new Error('DOCX XML 无法解析。');
+    return doc;
+  };
   if (!files['word/document.xml']) throw new Error('请选择有效的 DOCX；旧 DOC 请先另存为 DOCX。');
   const doc = parse('word/document.xml'); const numbering = parse('word/numbering.xml'); const rels = parse('word/_rels/document.xml.rels');
   const warnings: string[] = ['DOCX 为来源结构预览，请对照原文件核对表格、编号和公式。']; const images: DocxExtraction['images'] = []; let objectNumber=0; const abstracts = new Map<string, Map<string,{format:string;start:number}>>();
-  for (const node of [...numbering.getElementsByTagName('*')].filter(e => e.localName === 'abstractNum')) {
+  for (const node of elements(numbering).filter(e => e.localName === 'abstractNum')) {
     const levels = new Map<string,{format:string;start:number}>();
     for (const level of local(node,'lvl')) levels.set(attr(level,'ilvl'), { format: attr(local(level,'numFmt')[0],'val'), start: Number(attr(local(level,'start')[0],'val')) || 1 });
     abstracts.set(attr(node,'abstractNumId'),levels);
   }
-  const ids = new Map<string,string>(); for (const node of [...numbering.getElementsByTagName('*')].filter(e => e.localName === 'num')) ids.set(attr(node,'numId'),attr(local(node,'abstractNumId')[0],'val'));
+  const ids = new Map<string,string>(); for (const node of elements(numbering).filter(e => e.localName === 'num')) ids.set(attr(node,'numId'),attr(local(node,'abstractNumId')[0],'val'));
   const counts = new Map<string,number>();
-  const targets = new Map([...rels.getElementsByTagName('*')].filter(e=>e.localName==='Relationship' && e.getAttribute('TargetMode')!=='External').map(e=>[e.getAttribute('Id'),e.getAttribute('Target') ?? '']));
+  const targets = new Map(elements(rels).filter(e=>e.localName==='Relationship' && e.getAttribute('TargetMode')!=='External').map(e=>[e.getAttribute('Id'),e.getAttribute('Target') ?? '']));
   function text(node: Node): string {
     if (node.nodeType === 3) return '';
     if (node.nodeType !== 1) return ''; const e=node as Element;
@@ -36,9 +47,9 @@ export function extractDocxStructure(bytes: Uint8Array, Parser: typeof DOMParser
       if (target && /^media\/[^/\\]+$/.test(target) && files[`word/${target}`] && ['png','jpg','jpeg','webp'].includes(extension ?? '')) images.push({marker,bytes:files[`word/${target}`],mime:`image/${extension==='jpg'?'jpeg':extension}`});
       else warnings.push('含无法提取的图片或嵌入对象，需在原文件核对并转写。'); return marker;
     }
-    const children = () => [...e.childNodes].map(text).join('');
+    const children = () => Array.from(e.childNodes).map(text).join('');
     if (e.localName === 'f') return `(${local(e,'num').map(childrenText).join('')})/(${local(e,'den').map(childrenText).join('')})`;
-    if (e.localName === 'sSup' || e.localName === 'sSub') return `${childrenText([...e.children].find(n=>n.localName==='e')!)}${e.localName==='sSup'?'^':'_'}(${childrenText([...e.children].find(n=>['sup','sub'].includes(n.localName))!)})`;
+    if (e.localName === 'sSup' || e.localName === 'sSub') return `${childrenText(direct(e).find(n=>n.localName==='e')!)}${e.localName==='sSup'?'^':'_'}(${childrenText(direct(e).find(n=>['sup','sub'].includes(n.localName))!)})`;
     if (e.localName === 'r') {
       const val=attr(local(e,'vertAlign')[0],'val'); const value=children(); return val==='superscript'?`^(${value})`:val==='subscript'?`_(${value})`:value;
     }
@@ -54,12 +65,12 @@ export function extractDocxStructure(bytes: Uint8Array, Parser: typeof DOMParser
     }
     return children();
   }
-  function childrenText(e: Element | undefined) { return e ? [...e.childNodes].map(text).join('') : ''; }
-  const body = [...doc.getElementsByTagName('*')].find(e=>e.localName==='body'); if(!body)throw new Error('DOCX 缺少正文。');
+  function childrenText(e: Element | undefined) { return e ? Array.from(e.childNodes).map(text).join('') : ''; }
+  const body = elements(doc).find(e=>e.localName==='body'); if(!body)throw new Error('DOCX 缺少正文。');
   const blocks:string[]=[];const outside:string[]=[];const source:string[]=[];
-  for(const child of [...body.children]) {
+  for(const child of direct(body)) {
     if(child.localName==='tbl') {
-      const rows=[...child.children].filter(e=>e.localName==='tr').map(row=>[...row.children].filter(e=>e.localName==='tc').map(cell=>childrenText(cell).trim()));
+      const rows=direct(child).filter(e=>e.localName==='tr').map(row=>direct(row).filter(e=>e.localName==='tc').map(cell=>childrenText(cell).trim()));
       source.push(rows.map(row=>row.join(' | ')).join('\n'));
       const headers=rows[0]?.map(cell=>cell.replace(/[：:\s]/g,''))??[];
       if(['题型','题干','答案'].every(h=>headers.includes(h))) {

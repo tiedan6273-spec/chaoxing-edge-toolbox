@@ -45,7 +45,7 @@ export function createUpdateService(dependencies: UpdateServiceDependencies) {
   async function load() {
     const metadata = await dependencies.readBuildInfo().catch((error: unknown) => console.warn('无法读取扩展构建信息', error));
     const build = normalizeBuildInfo(metadata, dependencies.installedVersion);
-    const buildKey = JSON.stringify([build.version, build.source, build.commit]);
+    const buildKey = JSON.stringify([build.version, build.source, build.commit, Boolean(build.dirty)]);
     const raw = await dependencies.readCache().catch((error: unknown) => console.warn('无法读取更新检查记录', error));
     const cache: UpdateCache = { buildKey };
     if (record(raw)) {

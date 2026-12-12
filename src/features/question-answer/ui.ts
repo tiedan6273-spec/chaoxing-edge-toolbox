@@ -17,6 +17,7 @@ import { createDiagnosticView } from '../activity/diagnostics';
 import { createSavedActions } from '../saved-questions/ui';
 import { createSimilarView } from '../local-question-bank/similar-ui';
 import { createPaperFlowView } from './flow-controller';
+import { createPageDiagnostics } from './page-diagnostics';
 
 interface QuestionAnswerViewDependencies {
   answer: QuestionAnswerController;
@@ -155,6 +156,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   historyBody.append(historyMessage, restoreHistory, clearHistory, confirmHistory); history.append(historyBody);
   const usage = createUsageView(() => { void dependencies.openSettings('api'); });
   const diagnostic = createDiagnosticView({ recheck: () => dependencies.answer.preview?.(), settings: () => { void dependencies.openSettings('api'); } });
+  const pageDiagnostics = createPageDiagnostics(signal);
   const operationControls = createElement('div', 'answer-operation-controls');
   const modeLabel = createElement('label', '', '处理模式');
   const mode = createElement('select'); mode.setAttribute('aria-label', '处理模式');
@@ -172,7 +174,8 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   const reviewAgain = button('重新请求 AI', 'review-again');
   const reviewConfirm = createElement('div', 'answer-replace-confirm');
   reviewConfirm.hidden = true;
-  reviewConfirm.append(createElement('p', '', '将重新读取当前页并产生一次新的 AI 复检用量。'));
+  reviewConfirm.append(createElement('p', '', '将跳过缓存并重新请求 AI，按用量计费。需要分批时会再次确认批数。'));
+  const approveBatches = button('确认分批复检', 'review-batches', true);
   const confirmReview = button('确认重新复检', 'review-confirm');
   const cancelReview = button('取消', 'review-cancel');
   reviewConfirm.append(confirmReview, cancelReview);
@@ -188,11 +191,12 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   const reviewScopeTitle = createElement('summary');
   const reviewSkipped = createElement('ul');
   reviewScope.append(reviewScopeTitle, reviewSkipped);
-  reviewActions.append(reviewStatus, reviewAgain, reviewSettings, reviewConfirm, reviewScope);
+  reviewActions.append(reviewStatus, approveBatches, reviewAgain, reviewSettings, reviewConfirm, reviewScope);
   if (dependencies.embedded) reviewActions.prepend(reviewButton, reviewStop);
   else actions.append(reviewButton, reviewStop);
   root.append(heading, reviewActions, operationControls, configuration, message, diagnostic.element, progressLine, completion, paperStatus, differences, grid, rows, history, usage.element, copyActions, resultExport.element, copyStatus, copyFallback, exchange.element);
   const flowView = dependencies.answer.flow ? createPaperFlowView(dependencies.answer.flow) : undefined;
+  root.insertBefore(pageDiagnostics.element, progressLine);
   if (flowView) root.insertBefore(flowView.element, history);
 
   let settings: Settings | undefined;
@@ -503,6 +507,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     confirmHistory.disabled = clearHistory.disabled;
     if (state.running || state.previewStale || !previewEnabled) confirmHistory.hidden = true;
     diagnostic.update(state.reviewError || state.message, state.phase === 'error', state.running || Boolean(state.history?.busy));
+    pageDiagnostics.update(state);
     const extractionEnabled = Boolean(settings && isFeatureEnabled(settings, 'question-extract'));
     const identity = JSON.stringify(state.rows.map(row => [row.id, row.target.frameId, row.target.documentId, row.target.documentKey,
       row.target.scopeKey, row.target.question.fingerprint]));
@@ -561,7 +566,9 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     const showRunActions = dependencies.showRunActions?.() ?? true;
     start.hidden = !enabled || state.running || !showRunActions;
     start.disabled = !canStart();
-    start.textContent = dependencies.embedded ? '仅本次答题' : state.phase === 'paused' ? '继续处理' : state.mode === 'search' ? '搜索所选题目' : '填写所选题目';
+    const pausedReview = state.phase === 'paused' && state.taskKind === 'review';
+    start.textContent = dependencies.embedded ? '仅本次答题' : state.phase === 'paused' && !pausedReview
+      ? state.mode === 'search' ? '继续搜题' : '继续填写' : state.mode === 'search' ? '搜索所选题目' : '填写所选题目';
     start.title = state.previewStale ? '页面已变化，请先刷新题目。' : !state.rows.length ? '请先识别当前页题目。'
       : state.mode === 'search' ? '仅搜索所选范围的参考答案，不填写或交卷。'
         : state.rows.every(row => row.readOnly || !row.target.question.supported) ? '当前题目为只读或暂不支持，请切换只搜题。' : '处理当前已识别题目，保留已有答案。';
@@ -580,7 +587,11 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     else reviewReason = '点击后自动重新识别，复核当前已加载的完整答案；未复核题目会列出原因。复检不改写、保存或提交答案。';
     reviewActions.hidden = !reviewSupported;
     reviewButton.hidden = !reviewSupported;
-    reviewButton.textContent = state.reviewing ? '复检进行中…' : state.reviewAvailable ? '核对并复用复检结果' : 'AI 复检当前页';
+    approveBatches.hidden = !state.reviewConfirmation;
+    approveBatches.disabled = !state.reviewConfirmation || !state.reviewing || saving;
+    if (state.reviewConfirmation) approveBatches.textContent = `确认复检 · 新请求 ${state.reviewConfirmation.requests} 次`;
+    reviewButton.textContent = state.reviewConfirmation ? '等待分批确认' : state.reviewing ? '复检进行中…'
+      : pausedReview ? '继续复检' : state.reviewAvailable ? '核对并复用复检结果' : 'AI 复检当前页';
     reviewButton.disabled = state.running || saving || Boolean(state.sourceSaving) || Boolean(state.history?.busy);
     reviewStop.hidden = !state.reviewing;
     reviewAgain.hidden = !state.reviewAvailable || Boolean(state.reviewing);
@@ -600,7 +611,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     reviewScope.hidden = !state.reviewSummary;
     if (state.reviewSummary) {
       const summary = state.reviewSummary;
-      reviewScopeTitle.textContent = `范围：已加载 ${summary.loaded} 题 · 已复检 ${summary.reviewed} · 未复检 ${summary.skipped.length}${summary.completePaper ? '' : ' · 未确认整卷'}`;
+      reviewScopeTitle.textContent = `范围：已加载 ${summary.loaded} 题 · 已复检 ${summary.reviewed} · 跳过 ${summary.skipped.length}${summary.completePaper ? '' : ' · 未确认整卷'}`;
       const signature = JSON.stringify(summary.skipped);
       if (reviewSkipped.dataset.signature !== signature) {
         reviewSkipped.dataset.signature = signature;
@@ -655,6 +666,11 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     dependencies.answer.reviewAnswers?.();
   }, { signal });
   reviewStop.addEventListener('click', () => { if (state.reviewing) dependencies.answer.stop(); }, { signal });
+  approveBatches.addEventListener('click', () => {
+    if (approveBatches.disabled) return;
+    approveBatches.disabled = true;
+    dependencies.answer.confirmReviewBatches?.();
+  }, { signal });
   reviewSettings.addEventListener('click', () => { void openSettings(settings?.features['ai-answer'] ? 'api' : 'features'); }, { signal });
   reviewAgain.addEventListener('click', () => { if (!reviewAgain.disabled) reviewConfirm.hidden = false; }, { signal });
   cancelReview.addEventListener('click', () => { reviewConfirm.hidden = true; }, { signal });

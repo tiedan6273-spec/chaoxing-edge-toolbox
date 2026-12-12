@@ -84,9 +84,10 @@ export interface AnswerRow {
   /** Completed provider result, retained independently of page edits or a failed write. */
   resultAnswer?: ApplicableAnswer;
   resultApplicable?: boolean;
-  currentAnswer?: ApplicableAnswer; readOnly?: boolean;
+  currentAnswer?: ApplicableAnswer; readOnly?: boolean; readable?: boolean;
   review?: {
-    status: 'suspect' | 'uncertain';
+    status: 'suspect' | 'uncertain' | 'pass' | 'skipped';
+    reviewedAt?: string;
     suggestedAnswer?: ApplicableAnswer;
     reason: string;
   };
@@ -99,13 +100,17 @@ export interface QuestionAnswerState {
   phase: 'idle' | 'scanning' | 'running' | 'paused' | 'complete' | 'error'; running: boolean;
   source: AnswerSourceMode | null; rows: AnswerRow[]; message: string;
   mode?: AnswerMode; range?: AnswerRange;
+  taskKind?: AnswerMode | 'review';
+  connection?: 'connected' | 'disconnected' | 'changed' | 'unavailable';
+  reviewConfirmation?: { batches: number; requests: number };
   history?: { available: number; busy: boolean; message: string };
   sources?: AnswerSourcesStatus; sourcesError?: string; sourceSaving?: boolean;
   selectedId?: string; activeId?: string; followProgress?: boolean;
   previewing?: boolean; previewStale?: boolean; papers?: AnswerPaper[];
   completion?: 'saving' | 'submitting' | 'saved' | 'submitted' | 'unconfirmed';
   reviewing?: boolean; reviewProgress?: string; reviewError?: string; reviewAvailable?: boolean;
-  reviewSummary?: { loaded: number; reviewed: number; completePaper: boolean; skipped: Array<{ number: string; reason: string }> };
+  reviewSummary?: { loaded: number; reviewed: number; completePaper: boolean; skipped: Array<{ number: string; reason: string }>;
+    checkedAt?: string; batches?: number; requests?: number };
 }
 export interface QuestionAnswerController {
   flow?: import('./flow-controller').PaperFlowController;
@@ -115,6 +120,7 @@ export interface QuestionAnswerController {
   refreshSources(): void; settingsChanged(): void; dispose(): void;
   preview?(): void; selectQuestion?(id: string): void; followProgress?(): void;
   reviewAnswers?(force?: boolean): void;
+  confirmReviewBatches?(): void;
   setMode?(mode: AnswerMode): void; setRange?(range: AnswerRange): void;
   search?(id: string): void; applyResult?(id: string, replace?: boolean): void;
   restoreHistory?(): void; clearHistory?(): void;

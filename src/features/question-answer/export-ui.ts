@@ -48,10 +48,16 @@ export function createResultsExportView(dependencies: {
     // Only count already-held values; rendering never makes a request or creates a file.
     const resultCount = state.rows.filter(row => hasAnswerContent(row.resultAnswer)).length;
     const pageCount = state.rows.filter(row => hasAnswerContent(row.currentAnswer)).length;
-    help.textContent = `${state.previewStale ? '上次页面保留结果' : '当前已加载'} ${state.rows.length} 题 · 已获取答案 ${resultCount} 题 · 页面有答案 ${pageCount} 题。${state.running ? '正在处理，可导出此刻结果。' : ''}`;
+    const review = state.reviewSummary;
+    const coverage = review && format.value !== 'bank' ? ` · 已复检 ${review.reviewed} 题 · 跳过 ${review.skipped.length} 题` : '';
+    help.textContent = `${state.previewStale ? '上次页面保留结果' : '当前已加载'} ${state.rows.length} 题 · 已获取答案 ${resultCount} 题 · 页面有答案 ${pageCount} 题${coverage}。${state.running ? '正在处理，可导出此刻结果。' : ''}`;
     button.title = '下载当前列表的题目、选项、已有结果与状态；导出不调用 AI。';
   }
-  format.addEventListener('change', () => { originLabel.hidden = format.value !== 'bank'; status.hidden = true; }, { signal: listeners.signal });
+  format.addEventListener('change', () => {
+    originLabel.hidden = format.value !== 'bank';
+    status.hidden = true;
+    update(dependencies.getState(), enabled);
+  }, { signal: listeners.signal });
   button.addEventListener('click', () => {
     if (!enabled || disposed || button.disabled) return;
     const choice = format.value;

@@ -6,11 +6,17 @@ export type { ChatContentPart, ChatMessage } from './model-client';
 export const requestChatCompletion: typeof request = async (config, messages, signal, progress, options: ChatCompletionOptions = {}) => {
   if (signal.aborted) throw new ModelRequestError('cancelled', '已取消生成。');
   const { beginUsage, finishUsage, UsageBudgetError } = await import('../activity/usage-background');
+  if (signal.aborted) throw new ModelRequestError('cancelled', '已取消生成。');
   const ticket = await beginUsage(config).catch(error => {
+    if (signal.aborted) throw new ModelRequestError('cancelled', '已取消生成。');
     throw new ModelRequestError('budget', error instanceof UsageBudgetError ? error.message : '无法可靠记录 AI 用量，已停止请求；请检查扩展存储后重试。');
   });
-  let usage: TokenUsage | undefined;
+  let usage: TokenUsage | 'not-sent' | undefined;
   try {
+    if (signal.aborted) {
+      usage = 'not-sent';
+      throw new ModelRequestError('cancelled', '请求发送前已取消，未计入用量。');
+    }
     return await request(config, messages, signal, progress, { ...options, onUsage: value => { usage = value; options.onUsage?.(value); } });
   } catch (error) {
     // Explicit HTTP rejection happened before generation; it must not poison a budget as unknown usage.

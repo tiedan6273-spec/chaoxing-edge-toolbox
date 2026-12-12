@@ -11,7 +11,10 @@ import { inspectZjoocQuestionPage } from '../src/features/question-answer/adapte
 import { readQuestionControl } from '../src/features/question-answer/adapters/chaoxing';
 import { zjoocExamFixture } from './fixtures/zjooc-exam';
 import type { AnswerRuntime } from '../src/features/question-answer/client';
-import type { QuestionReviewRequest } from '../src/features/question-answer/review';
+import { parseQuestionReview, type QuestionReviewRequest, type QuestionReviewResult } from '../src/features/question-answer/review';
+import { describeToolboxTask } from '../src/features/floating-toolbox/task-status';
+import { createQuestionResultsFile } from '../src/features/question-answer/export';
+import { pageDiagnosticText } from '../src/features/question-answer/page-diagnostics';
 import type { AnswerFrameSnapshot } from '../src/features/question-answer/background';
 import type { AnswerControlSnapshot, AnswerSourcesStatus, QuestionSnapshot } from '../src/features/question-answer/types';
 import type { PageContext } from '../src/platform/page-context';
@@ -21,7 +24,7 @@ const question = (number = 1): QuestionSnapshot => ({ key: `q${number}`, fingerp
 const control = (): AnswerControlSnapshot => ({ ready: false, readable: true, version: 'v1', hasContent: true, complete: true, answer: { choices: ['b'] } });
 const sources: AnswerSourcesStatus = { selection: null, bank: { configured: false, authorized: false }, ai: { enabled: true, configured: true, authorized: true, supportsImages: false } };
 async function until(check: () => boolean) { for (let i = 0; i < 1000; i++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 2)); } throw new Error('timed out'); }
-function harness() {
+function harness(review?: (request: QuestionReviewRequest, signal: AbortSignal) => Promise<QuestionReviewResult>) {
   const frame: AnswerFrameSnapshot = { frameId: 0, snapshot: { documentKey: 'doc', scopeKey: 'paper', scene: 'exam', questions: [question()], complete: true, allLoaded: false, canSave: false, canSubmit: false } };
   const controls = new Map<string, AnswerControlSnapshot>([['q1', control()]]);
   const calls = { scans: 0, requests: [] as QuestionReviewRequest[], writes: 0 };
@@ -36,7 +39,10 @@ function harness() {
   const controller = createQuestionAnswerController({ runtime, isEnabled: () => false, canReview: () => true, canPreview: () => true,
     reviewScanAttempts: 6, reviewScanDelayMs: 1, getSources: async () => structuredClone(status), saveSource: async () => {},
     generate: async () => { throw new Error('unexpected generation'); },
-    review: async request => { calls.requests.push(structuredClone(request)); return { batchId: request.batchId, items: request.items.map(item => ({ questionId: item.questionId, status: 'suspect', suggestedAnswer: { choices: ['a'] }, reason: '建议核对甲' })) }; },
+    review: async (request, signal) => {
+      calls.requests.push(structuredClone(request));
+      return review ? review(request, signal) : { batchId: request.batchId, items: request.items.map(item => ({ questionId: item.questionId, status: 'suspect', suggestedAnswer: { choices: ['a'] }, reason: '建议核对甲' })) };
+    },
   });
   return { controller, calls, frame, controls, status, setLoaded(value: boolean) { loaded = value; }, beforeScan(fn: () => void) { beforeScan = fn; }, invalidate() { invalidation?.(); },
     async done() { await until(() => !controller.getState().running && ['complete', 'paused', 'error'].includes(controller.getState().phase)); } };
@@ -83,7 +89,7 @@ test('partial completed paper reviews reliable answers with filling disabled and
   } finally { h.controller.dispose(); }
 });
 
-test('late SPA mounts and discovery invalidation recover within one user click and one provider call', async () => {
+test('smoke late SPA mounts and discovery invalidation recover within one user click and one provider call', async () => {
   const h = harness(); h.setLoaded(false);
   h.beforeScan(() => { if (h.calls.scans === 3) { h.setLoaded(true); h.invalidate(); } });
   try {
@@ -91,6 +97,55 @@ test('late SPA mounts and discovery invalidation recover within one user click a
     await h.done(); assert.equal(h.calls.requests.length, 1); assert.equal(h.controller.getState().phase, 'complete');
     assert.ok(h.calls.scans >= 4); assert.equal(h.calls.writes, 0);
   } finally { h.controller.dispose(); }
+});
+
+test('smoke 分批确认、暂停后只读恢复、复用已完成批次及复检导出', async () => {
+  let call = 0;
+  const h = harness(async (request, signal) => {
+    if (++call === 2) return new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    return parseQuestionReview(request, JSON.stringify({ version: 1, mode: 'review', batchId: request.batchId,
+      items: request.items.map(({ questionId, currentAnswer }) => ({ questionId, status: 'pass',
+        ...(questionId === 'q-2' ? {} : { suggestedAnswer: currentAnswer }) })) }));
+  });
+  h.frame.snapshot.questions = [1, 2, 3, 4, 5].map(n => ({ ...question(n), stem: '私密题干'.repeat(6250) }));
+  for (let n = 2; n <= 4; n++) h.controls.set(`q${n}`, control());
+  h.controls.set('q5', { ...control(), complete: false, hasContent: false, answer: {} });
+  const task = () => describeToolboxTask('zjooc-exam', { questionAnswer: h.controller });
+  const dom = new JSDOM('', { url: 'https://www.zjooc.cn/ucenter/student/paper/qa?secret=hidden' });
+  try {
+    h.controller.reviewAnswers!();
+    await until(() => Boolean(h.controller.getState().reviewConfirmation));
+    assert.deepEqual(h.controller.getState().reviewConfirmation, { batches: 2, requests: 2 });
+    assert.equal(call, 0);
+    h.controller.confirmReviewBatches!();
+    await until(() => call === 2);
+    task().action!.run();
+    await h.done();
+    assert.equal(task().action?.label, '继续复检');
+    task().action!.run();
+    await until(() => Boolean(h.controller.getState().reviewConfirmation));
+    assert.deepEqual(h.controller.getState().reviewConfirmation, { batches: 2, requests: 1 });
+    h.controller.confirmReviewBatches!();
+    await h.done();
+    const state = h.controller.getState();
+    assert.equal(state.phase, 'complete');
+    assert.equal(h.calls.writes, 0);
+    assert.deepEqual(h.calls.requests.map(request => request.items.map(item => item.questionId)), [['q-1', 'q-2', 'q-3'], ['q-4'], ['q-4']]);
+    const json = JSON.parse(createQuestionResultsFile(state, 'json', '').content);
+    assert.equal(json.reviewSummary.reviewed, 4);
+    assert.equal(json.reviewSummary.skipped[0].number, '5');
+    assert.ok(json.items[0].review.reviewedAt);
+    assert.deepEqual(json.items.map((item: {review: {status: string}}) => item.review.status), ['pass','uncertain','pass','pass','skipped']);
+    const txt = createQuestionResultsFile(state, 'txt', '').content;
+    assert.match(txt, /已复检 4\/5/);
+    assert.match(txt, /未提供独立答案/);
+    assert.match(txt, /跳过第 5 题/);
+    const diagnostic = pageDiagnosticText({ ...state, message: 'API Key secret' }, dom.window.document);
+    assert.match(diagnostic, /浙学.*考试/);
+    assert.doesNotMatch(diagnostic, /私密题干|secret|hidden|https/);
+    h.controller.reviewAnswers!(); await h.done();
+    assert.equal(call, 3);
+  } finally { h.controller.dispose(); dom.window.close(); }
 });
 
 test('empty page times out without charge and the same review action can retry after loading', async () => {
@@ -103,11 +158,12 @@ test('empty page times out without charge and the same review action can retry a
   } finally { h.controller.dispose(); }
 });
 
-test('model configuration failure is recoverable and never produces a provider call', async () => {
+test('smoke model configuration failure is recoverable without classifying the page as disconnected', async () => {
   const h = harness(); h.status.ai.authorized = false;
   try {
     h.controller.reviewAnswers!(); await h.done(); assert.equal(h.calls.requests.length, 0);
     assert.match(h.controller.getState().reviewError!, /授权/);
+    assert.equal(h.controller.getState().connection, 'connected');
     h.status.ai.authorized = true; h.controller.reviewAnswers!(); await h.done(); assert.equal(h.calls.requests.length, 1);
   } finally { h.controller.dispose(); }
 });

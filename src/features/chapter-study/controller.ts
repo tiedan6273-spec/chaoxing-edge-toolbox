@@ -255,7 +255,7 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
             || progress.sequence <= progressSequence) return;
           try { assertCurrent(current); } catch { return; }
           progressSequence = progress.sequence;
-          emit({ phase: progress.phase === 'playing' ? 'running' : progress.phase, running: true, message: progress.message });
+          emit({ phase: progress.phase === 'playing' || progress.phase === 'reading' ? 'running' : progress.phase, running: true, message: progress.message });
           if (progress.phase === 'verification') {
             waitingForVerification = true;
             notice(current.runId, 'verification', `${target.documentKey}:${target.key}:${progress.sequence}`, progress.message);

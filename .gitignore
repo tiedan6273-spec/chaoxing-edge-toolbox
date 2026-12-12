@@ -7,40 +7,17 @@ artifacts/
 .DS_Store
 Thumbs.db
 
-# Local-only validation and captured data
-test/
+# Tests live under test/. Keep local captures out of source control.
 tests/
 __tests__/
 *.test.*
 *.spec.*
-!tests/
-!tests/assessment.test.ts
-!tests/assessment-recovery.test.ts
-!tests/chaoxing-exam-recovery.test.ts
-!tests/zjooc-exam-review.test.ts
-!tests/review-recovery.test.ts
-!tests/floating-toolbox.test.ts
-!tests/settings.test.ts
-!tests/zjooc-rate.test.ts
-!tests/zjooc-start.test.ts
-!tests/results-export.test.ts
-!tests/local-libraries.test.ts
-!tests/exam-search.test.ts
-!tests/activity.test.ts
-!tests/review-models.test.ts
-!tests/deepseek-connection.test.ts
-!tests/library-edit-saved.test.ts
-!tests/think-similar.test.ts
-!tests/paper-flow.test.ts
-!tests/document-import.test.ts
-!tests/api-dashboard.test.ts
-!tests/api-endpoint-usage.test.ts
-!tests/usage-settings-export.test.ts
-!tests/upstream-sync-features.test.ts
-!tests/update-release.test.ts
-!tests/fixtures/
-!tests/fixtures/zjooc-review.html
-!tests/fixtures/zjooc-exam.ts
+/test/**
+!/test/**/
+!/test/**/*.ts
+!/test/**/*.test.js
+!/test/**/*.spec.js
+!/test/fixtures/zjooc-review.html
 .env
 .env.*
 attachments/

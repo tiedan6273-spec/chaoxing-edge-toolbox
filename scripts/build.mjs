@@ -3,6 +3,8 @@ import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const { version } = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
@@ -72,9 +74,22 @@ await mkdir(resolve(root, 'dist/popup'), { recursive: true });
 await mkdir(resolve(root, 'dist/options'), { recursive: true });
 await cp(resolve(root, 'public/icons'), resolve(root, 'dist/icons'), { recursive: true });
 await writeFile(resolve(root, 'dist/manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-await writeFile(resolve(root, 'dist/build-info.json'), `${JSON.stringify(createBuildInfo(version, process.env), null, 2)}\n`);
+function buildMetadata() {
+  const info = createBuildInfo(version, process.env);
+  if (info.source !== 'local' || info.commit || !existsSync(resolve(root, '.git'))) return info;
+  const git = (...args) => execFileSync('git', ['--no-optional-locks', '-c', `safe.directory=${resolve(root).replaceAll('\\', '/')}`, ...args],
+    { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
+  try {
+    const commit = git('rev-parse', 'HEAD');
+    if (/^[0-9a-f]{40}$/.test(commit)) {
+      return { ...info, commit, dirty: Boolean(git('status', '--porcelain', '--untracked-files=normal')) };
+    }
+  } catch { /* A source archive or a system without Git can still build locally. */ }
+  return info;
+}
 
 async function copyPopup() {
+  await writeFile(resolve(root, 'dist/build-info.json'), `${JSON.stringify(buildMetadata(), null, 2)}\n`);
   await cp(resolve(root, 'src/popup/index.html'), resolve(root, 'dist/popup/index.html'));
   await cp(resolve(root, 'src/popup/style.css'), resolve(root, 'dist/popup/style.css'));
   await cp(resolve(root, 'src/options/index.html'), resolve(root, 'dist/options/index.html'));
@@ -117,6 +132,7 @@ await build({ entryPoints: ['src/features/local-question-bank/import-worker.ts']
   platform: 'browser', charset: 'utf8', legalComments: 'linked', logLevel: 'info' });
 await cp(resolve(root, 'node_modules/pdfjs-dist/LICENSE'), resolve(root, 'dist/vendor/PDFJS-LICENSE.txt'));
 await cp(resolve(root, 'node_modules/mammoth/LICENSE'), resolve(root, 'dist/vendor/MAMMOTH-LICENSE.txt'));
+await cp(resolve(root, 'node_modules/@xmldom/xmldom/LICENSE'), resolve(root, 'dist/vendor/XMLDOM-LICENSE.txt'));
 await cp(resolve(root, 'node_modules/minisearch/LICENSE.txt'), resolve(root, 'dist/vendor/MINISEARCH-LICENSE.txt'));
 
 // Offline OCR assets. OEM 1 uses the compact integer LSTM language models.

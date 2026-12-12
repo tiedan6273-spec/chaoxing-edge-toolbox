@@ -483,7 +483,8 @@ async function finishCoursewareJob(win: StudyPageWindow, scope: StudyTaskScope):
   return acted('已调用课件阅读接口，等待目录绿勾确认。');
 }
 
-async function runPdfCourseware(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {
+async function runPdfCourseware(win: StudyPageWindow, scope: StudyTaskScope, report: ReportProgress): Promise<StudyTaskOutcome> {
+  report('reading', '正在等待课件阅读器加载…');
   const deadline = Date.now() + 15_000;
   let frame = findPdfReader(win.document);
   while (!frame && Date.now() < deadline) {
@@ -497,7 +498,10 @@ async function runPdfCourseware(win: StudyPageWindow, scope: StudyTaskScope): Pr
     return attention('PDF 阅读器未就绪，请检查课件后重试。');
   }
   try {
-    await scrollPdfReaderToBottom(frame, scope.signal);
+    await scrollPdfReaderToBottom(frame, scope.signal, (percent, total) => {
+      const pages = total ? ` · 共 ${total} 页` : '';
+      report('reading', percent === 100 ? `已到当前底部，正在等待末页加载${pages}…` : `课件滚动进度 ${percent}%${pages}`);
+    });
   } catch (error) {
     if (error && typeof error === 'object' && 'name' in error && error.name === 'AbortError') throw error;
     return attention(error instanceof Error ? error.message : String(error));
@@ -506,15 +510,16 @@ async function runPdfCourseware(win: StudyPageWindow, scope: StudyTaskScope): Pr
   return acted('PDF 课件已滚动到底部，等待目录绿勾确认。');
 }
 
-function runCourseware(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {
+function runCourseware(win: StudyPageWindow, scope: StudyTaskScope, report: ReportProgress): Promise<StudyTaskOutcome> {
   return isPdfCoursewareUrl(win.location.href) || win.document.querySelector('iframe#panView')
-    ? runPdfCourseware(win, scope) : finishCoursewareJob(win, scope);
+    ? runPdfCourseware(win, scope, report) : finishCoursewareJob(win, scope);
 }
 
-async function runAudioPpt(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {
+async function runAudioPpt(win: StudyPageWindow, scope: StudyTaskScope, report: ReportProgress): Promise<StudyTaskOutcome> {
   if (typeof win.swiperNext !== 'function') return attention('带音频 PPT 缺少翻页接口，请手动完成阅读。');
-  const slides = win.document.querySelectorAll('.swiper-container .swiper-slide').length;
-  if (!slides) return attention('带音频 PPT 尚未加载幻灯片，请稍后重试。');
+  const readSlides = () => Array.from(win.document.querySelectorAll('.swiper-container .swiper-slide:not(.swiper-slide-duplicate)'));
+  let slides = readSlides();
+  if (!slides.length) return attention('带音频 PPT 尚未加载幻灯片，请稍后重试。');
   for (const audio of win.document.querySelectorAll('audio')) {
     const previousMuted = audio.muted;
     const mute = (): void => { audio.muted = true; };
@@ -522,10 +527,27 @@ async function runAudioPpt(win: StudyPageWindow, scope: StudyTaskScope): Promise
     if (!audio.paused) mute();
     scope.add(() => { if (audio.muted) audio.muted = previousMuted; });
   }
-  for (let index = 0; index < slides; index += 1) {
+  for (let index = 0; index < slides.length; index += 1) {
     scope.check();
+    const active = slides.find(slide => slide.classList.contains('swiper-slide-active'));
+    const position = active ? slides.indexOf(active) : index;
+    report('reading', `带音频 PPT · 第 ${position + 1}/${slides.length} 页`);
+    if (active && position === slides.length - 1) {
+      await scope.wait(1500);
+      const latest = readSlides();
+      if (latest.length === slides.length) break;
+      slides = latest;
+    }
     win.swiperNext();
     await scope.wait(1000);
+    slides = readSlides();
+    if (!slides.length) return attention('PPT 阅读器已切换，请重新检查页面。');
+    if (active) {
+      const deadline = Date.now() + 8_000;
+      const moved = () => slides.some(slide => slide !== active && slide.classList.contains('swiper-slide-active'));
+      while (!moved() && Date.now() < deadline) { await scope.wait(250); slides = readSlides(); }
+      if (!moved()) return attention(`PPT 停在第 ${position + 1} 页，未确认翻页，请检查课件后继续。`);
+    }
   }
   await scope.wait(3000);
   return acted('带音频 PPT 已按页翻阅，等待目录绿勾确认。');
@@ -601,8 +623,8 @@ export async function runStudyTask(entry: DiscoveredStudyTask, scope: StudyTaskS
   scope.check();
   switch (entry.task.type) {
     case 'video': return runMedia(entry, scope, preferences, report);
-    case 'courseware': return runCourseware(entry.owner, scope);
-    case 'audio-ppt': return runAudioPpt(entry.owner, scope);
+    case 'courseware': return runCourseware(entry.owner, scope, report);
+    case 'audio-ppt': return runAudioPpt(entry.owner, scope, report);
     case 'book': return runBook(entry, scope);
     case 'hyperlink': return runHyperlink(entry, scope);
     case 'chapter-test': return { status: 'skipped', message: '章节测验暂不处理；若阻止目录出现绿勾，请手动完成。' };

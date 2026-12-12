@@ -40,12 +40,15 @@ export async function beginUsage(config: ApiConfig): Promise<{ id: string; prici
     return { id, pricing };
   });
 }
-export async function finishUsage(ticket: Awaited<ReturnType<typeof beginUsage>>, usage?: TokenUsage): Promise<void> {
+export async function finishUsage(ticket: Awaited<ReturnType<typeof beginUsage>>, usage?: TokenUsage | 'not-sent'): Promise<void> {
   try { await activityTransaction(async () => {
     const ledger = await readLedger();
     if (!ledger.pending.includes(ticket.id)) return;
     ledger.pending = ledger.pending.filter(id => id !== ticket.id);
-    if (usage) {
+    if (usage === 'not-sent') {
+      // Undo only this reservation. Once fetch starts, missing usage remains unknown.
+      ledger.requests = Math.max(0, ledger.requests - 1);
+    } else if (usage) {
       ledger.input += usage.input; ledger.output += usage.output; ledger.cached += usage.cached; ledger.reasoning += usage.reasoning;
       if (ticket.pricing) ledger.cost += usageCost(usage, ticket.pricing);
       else if (usage.input || usage.output || usage.cached || usage.reasoning) ledger.unknown++;

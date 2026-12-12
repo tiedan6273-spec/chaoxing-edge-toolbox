@@ -32,10 +32,7 @@ jobs:
       - name: 安装依赖
         run: npm ci
       - name: 静态检查与核心冒烟
-        run: |
-          npm run typecheck
-          npm run lint
-          npm run smoke
+        run: npm run check
       - name: 构建 dist
         run: npm run build
       - name: 打包扩展

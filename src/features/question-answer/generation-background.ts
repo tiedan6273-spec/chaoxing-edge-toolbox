@@ -143,7 +143,7 @@ export async function resolveQuestionReview(
   if (signal.aborted) throw new QuestionGenerationError('已取消整卷复检。');
   await waitForProvider('ai', signal, onStatus);
   if (signal.aborted) throw new QuestionGenerationError('已取消整卷复检。');
-  onStatus(`步骤 2/3 · AI 整卷复检 · ${config.model}（本次仅一个请求）…`);
+  onStatus(`正在复检 · ${config.model}…`);
   return generateQuestionReview(config, request, signal, onProgress);
 }
 
@@ -197,7 +197,7 @@ export function installQuestionGenerationBroker(): void {
             if (activeTabs.has(tabId)) throw new QuestionGenerationError('当前标签页已有答题或复检请求，请暂停后重试。');
             activeTabs.set(tabId, abort); heartbeat();
             const result = await resolveQuestionReview(request, abort.signal,
-              text => send({ type: 'progress', text }), text => send({ type: 'status', text }));
+              text => send({ type: 'status', text: `已接收 ${text.length} 字符…` }), text => send({ type: 'status', text }));
             send({ type: 'review-result', result });
           } catch (error) {
             send({ type: 'error', error: generationErrorMessage(error) });

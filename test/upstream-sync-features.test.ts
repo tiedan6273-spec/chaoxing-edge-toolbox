@@ -21,7 +21,7 @@ const parentUrl = 'https://mooc1.chaoxing.com/ananas/modules/pdf/index.html';
 const readerUrl = 'https://pan.chaoxing.com/mooc-ans/screen/v2/file_preview?id=paper';
 const reviewHtml = readFileSync(new URL('./fixtures/zjooc-review.html', import.meta.url), 'utf8');
 
-test('PDF reader waits for content and scrolls the overflowing ancestor through lazy growth', async () => {
+test('smoke PDF reader waits for content and scrolls the overflowing ancestor through lazy growth', async () => {
   assert.equal(isPdfCoursewareUrl(parentUrl), true);
   assert.equal(isPdfReaderUrl(readerUrl), true);
   assert.equal(isPdfReaderUrl('https://pan.chaoxing.com/screen/file/book'), true);
@@ -42,10 +42,15 @@ test('PDF reader waits for content and scrolls the overflowing ancestor through 
       scrollTop: { get: () => top, set: value => {
         top = value;
         steps.push(value);
-        if (value === 200) dom.window.setTimeout(() => { height = 420; }, 200);
+        if (value === 200) dom.window.setTimeout(() => {
+          height = 420;
+          inner.append(doc.createElement('canvas'));
+        }, 1400);
       } },
     });
     const image = inner.querySelector('img')!;
+    inner.setAttribute('data-total-pages', '2');
+    image.setAttribute('data-page-number', '1');
     let loaded = false;
     Object.defineProperties(image, { complete: { get: () => loaded }, naturalWidth: { value: 200 } });
     const pending = scrollPdfDocumentToBottom(doc, new AbortController().signal);

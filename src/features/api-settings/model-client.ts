@@ -4,7 +4,8 @@ import { isOfficialDeepSeek, needsDeepSeekRepair } from './deepseek';
 
 export type ChatContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
 export interface ChatMessage { role: 'system' | 'user'; content: string | ChatContentPart[] }
-export interface ChatCompletionOptions { totalTimeoutMs?: number; connectionTest?: boolean; onUsage?(usage: TokenUsage): void }
+export interface ChatCompletionOptions { totalTimeoutMs?: number; connectionTest?: boolean; review?: boolean; onUsage?(usage: TokenUsage): void }
+export const REVIEW_RESPONSE_LIMIT = 256_000;
 
 export class ModelRequestError extends Error {
   constructor(public readonly code: string, message: string, public readonly httpStatus?: number) { super(message); this.name = 'ModelRequestError'; }
@@ -40,13 +41,13 @@ function textContent(content: unknown): string {
   return content.map((part) => part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string' ? part.text : '').join('');
 }
 
-function ensureComplete(text: string, finishReason: unknown): string {
+function ensureComplete(text: string, finishReason: unknown, limit: number): string {
   if (finishReason === 'length') throw new ModelRequestError('incomplete', '模型回答被截断，未填入。请调整服务端输出限制后手动重试。');
   if (finishReason === 'content_filter' || finishReason === 'tool_calls' || finishReason === 'function_call') {
     throw new ModelRequestError('incomplete', '模型未返回可直接填入的完整文本回答。');
   }
   if (!text.trim()) throw new ModelRequestError('empty', '模型没有返回正文，未填入。请检查模型配置。');
-  if (text.length > 32000) throw new ModelRequestError('too-long', '模型回答过长，未自动填入。');
+  if (text.length > limit) throw new ModelRequestError('too-long', '模型回答过长，请缩小范围后重试。');
   return text.trim();
 }
 
@@ -58,11 +59,12 @@ export async function requestChatCompletion(
   onProgress: (text: string) => void = () => {},
   options: ChatCompletionOptions = {},
 ): Promise<string> {
+  if (signal.aborted) throw new ModelRequestError('cancelled', '已取消生成。');
+  const limit = options.review ? REVIEW_RESPONSE_LIMIT : 32_000;
   const abort = new AbortController();
   let timedOut = false;
   const cancel = () => abort.abort();
   signal.addEventListener('abort', cancel, { once: true });
-  if (signal.aborted) cancel();
   const requestedTimeout = options.totalTimeoutMs;
   const totalTimeoutMs = typeof requestedTimeout === 'number' && Number.isFinite(requestedTimeout)
     ? Math.min(600_000, Math.max(1_000, requestedTimeout)) : 90_000;
@@ -108,7 +110,7 @@ export async function requestChatCompletion(
       usage = readUsage(result?.usage);
       const choice = result?.choices?.[0];
       if (result?.error || !choice) throw new ModelRequestError('format', '接口未返回兼容的 Chat Completions 响应。');
-      const answer = ensureComplete(textContent(choice.message?.content), choice.finish_reason);
+      const answer = ensureComplete(textContent(choice.message?.content), choice.finish_reason, limit);
       onProgress(answer);
       return answer;
     }
@@ -133,7 +135,7 @@ export async function requestChatCompletion(
       // Only final answer content is collected; provider reasoning fields are never used.
       answer += textContent(choice.delta?.content);
       if (choice.finish_reason) finishReason = choice.finish_reason;
-      if (answer.length > 32000) throw new ModelRequestError('too-long', '模型回答过长，已停止生成。');
+      if (answer.length > limit) throw new ModelRequestError('too-long', '模型回答过长，已停止生成。');
       if (answer) onProgress(answer);
     };
     try {
@@ -157,7 +159,7 @@ export async function requestChatCompletion(
       reader.releaseLock();
     }
     if (!doneMarker && !finishReason) throw new ModelRequestError('incomplete', '连接在回答完成前中断，未自动填入。');
-    return ensureComplete(answer, finishReason);
+    return ensureComplete(answer, finishReason, limit);
   } catch (error) {
     if (error instanceof ModelRequestError) throw error;
     if (timedOut) throw new ModelRequestError('timeout', '模型请求超时，未填入。请检查接口响应速度后手动重试。');

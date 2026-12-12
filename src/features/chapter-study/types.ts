@@ -33,7 +33,7 @@ export interface StudyFrameSnapshot {
 export interface StudyTaskOutcome { status: 'acted' | 'skipped' | 'attention'; message: string; chapterIncomplete?: boolean }
 export interface StudyTaskProgress {
   runId: string; taskKey: string; documentKey: string; sequence: number;
-  phase: 'verification' | 'recovering' | 'playing' | 'manual-play'; message: string;
+  phase: 'verification' | 'recovering' | 'playing' | 'reading' | 'manual-play'; message: string;
 }
 export type StudyProgressReporter = (progress: StudyTaskProgress) => void;
 export interface StudyNotice { runId: string; eventId: string; kind: 'verification' | 'failure' | 'clear'; message: string }

@@ -26,7 +26,7 @@ function check(installedVersion: string, release = released, status = 200) {
   } });
 }
 
-test('正式版根据版本号与安装包状态展示，拒绝错仓库与非正式版', async () => {
+test('smoke 正式版根据版本号与安装包状态展示，拒绝错仓库与非正式版', async () => {
   assert.equal(UPDATE_REPOSITORY, 'tiedan6273-spec/chaoxing-edge-toolbox');
   const available = await check('0.4.7');
   assert.equal(available.status, 'available');

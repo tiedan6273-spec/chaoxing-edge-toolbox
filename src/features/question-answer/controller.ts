@@ -9,7 +9,7 @@ import {
 } from './review';
 import type { PacingWait } from '../answer-pacing/scheduler';
 import type { HistoryClient } from '../activity/history';
-import { digest } from '../activity/types';
+import { prepareReviewBatches, type ReviewCache } from './review-batches';
 import type {
   AnswerControlSnapshot, AnswerPageCommand, AnswerPaper, AnswerResult, AnswerRow, AnswerSourceMode, AnswerSourcesStatus, ApplicableAnswer, CompletionPolicy,
   ImportedAnswer, PreparedQuestion, QuestionAnswerController, QuestionAnswerState, QuestionTarget, AnswerMode,
@@ -42,10 +42,13 @@ interface Run {
   kind?: 'answer' | 'review';
   forceReview?: boolean;
   reviewScanning?: boolean;
+  approveBatches?(): void;
   mode?: AnswerMode; ids?: string[]; fresh?: boolean; useResult?: boolean;
 }
 const identity = (target: QuestionTarget) => ({ documentKey: target.documentKey, scopeKey: target.scopeKey, key: target.question.key, fingerprint: target.question.fingerprint });
 const rowId = (target: QuestionTarget) => `${target.frameId}:${target.documentId ?? ''}:${target.documentKey}:${target.scopeKey}:${target.question.key}`;
+const scanFailure = (error: unknown) => error instanceof Error && /连接|断开|失效|断联/.test(error.message)
+  ? 'disconnected' as const : 'unavailable' as const;
 const cancelled = () => new DOMException('答题已暂停。', 'AbortError');
 
 /** The top page owns one serial queue shared by manual actions and chapter learning. */
@@ -63,7 +66,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
   let previewTask: Promise<void> | undefined;
   let previewRequested = false;
   const results = new Map<string, { fingerprint: string; source: AnswerSourceMode; controlVersion: string; result: AnswerResult }>();
-  const reviewCache = new Map<string, QuestionReviewResult>();
+  const reviewCache: ReviewCache = new Map();
   let sourceSignature = '';
   let lastRange: { mode: AnswerMode; range: QuestionAnswerState['range']; ids: string[] } | undefined;
   let historyRevision = 0;
@@ -78,9 +81,12 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     if (disposed || run !== current || current.abort.signal.aborted || !(current.kind === 'review' ? canReview() : deps.isEnabled())) throw cancelled();
   };
   const updateRow = (id: string, patch: Partial<AnswerRow>) => emit({ rows: state.rows.map(row => row.id === id ? { ...row, ...patch } : row) });
+  function clearReview(): void {
+    emit({ reviewAvailable: false, reviewProgress: undefined, reviewSummary: undefined, rows: state.rows.map(row => ({ ...row, review: undefined })) });
+  }
   function invalidateResults(): void {
     reviewCache.clear();
-    emit({ reviewAvailable: false, reviewProgress: undefined, reviewSummary: undefined, rows: state.rows.map(row => ({ ...row, review: undefined })) });
+    clearReview();
     results.clear();
     emit({ rows: state.rows.map(row => ({ ...row, resultApplicable: false })) });
   }
@@ -98,7 +104,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
           message: retained?.message ?? (question.supported ? '等待处理' : question.reason || '当前题型暂不支持。'),
           text: retained?.text ?? '', source: retained?.source, tags: retained?.tags,
           resultAnswer: retained?.resultAnswer, resultApplicable: retained?.resultApplicable, currentAnswer: retained?.currentAnswer, readOnly: snapshot.complete || !question.supported,
-          review: retained?.review });
+          readable: retained?.readable, review: retained?.review });
         return id;
       });
       return { id: `${frame.frameId}:${frame.documentId ?? ''}:${snapshot.documentKey}:${snapshot.scopeKey}`,
@@ -108,11 +114,12 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     const samePaper = JSON.stringify([state.papers?.map(paper => [paper.id, paper.rowIds]), state.rows.map(row => row.target.question.fingerprint)])
       === JSON.stringify([papers.map(paper => [paper.id, paper.rowIds]), rows.map(row => row.target.question.fingerprint)]);
     for (const [id, cached] of results) if (!rows.some(row => row.id === id && row.target.question.fingerprint === cached.fingerprint)) results.delete(id);
-    emit({ rows, papers, previewStale: false, selectedId: rows.some(row => row.id === state.selectedId) ? state.selectedId : rows[0]?.id,
+    if (!samePaper) for (const row of rows) row.review = undefined;
+    emit({ rows, papers, previewStale: false, connection: 'connected', selectedId: rows.some(row => row.id === state.selectedId) ? state.selectedId : rows[0]?.id,
       activeId: samePaper && rows.some(row => row.id === state.activeId) ? state.activeId : undefined,
       followProgress: samePaper ? state.followProgress : true,
       completion: samePaper ? state.completion : undefined,
-      ...(!samePaper ? { reviewAvailable: false, reviewProgress: undefined } : {}),
+      ...(!samePaper ? { reviewAvailable: false, reviewProgress: undefined, reviewSummary: undefined } : {}),
       ...(!run && scope.length && scope.every(frame => frame.snapshot.complete) ? { mode: 'search' as const } : {}) });
     return rows;
   }
@@ -122,10 +129,12 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     const retained = state.rows.find(item => item.id === row.id);
     const stillFilled = retained?.phase === 'filled' && JSON.stringify(retained.currentAnswer) === JSON.stringify(control.answer);
     const answerChanged = retained?.currentAnswer !== undefined && !sameApplicableAnswer(retained.currentAnswer, control.answer);
-    if (answerChanged) emit({ reviewAvailable: false, reviewProgress: undefined });
+    const readable = control.readable ?? control.ready;
+    const readingChanged = retained?.readable !== undefined && retained.readable !== readable;
+    if ((answerChanged || readingChanged) && (state.reviewAvailable || state.reviewSummary) && !state.reviewing) clearReview();
     if (answerChanged && state.completion === 'saved') emit({ completion: 'unconfirmed' });
-    updateRow(row.id, { currentAnswer: control.answer, readOnly,
-      review: answerChanged || !(control.readable ?? control.ready) ? undefined : retained?.review,
+    updateRow(row.id, { currentAnswer: control.answer, readOnly, readable,
+      review: answerChanged || readingChanged ? undefined : retained?.review,
       ...(!preservePhase ? { phase: retained?.phase === 'searched' && retained.resultAnswer ? 'searched' : control.hasContent ? (stillFilled ? 'filled' : control.complete ? 'existing' : 'needs-review')
         : !row.target.question.supported ? 'unsupported' : 'pending',
       message: completed ? '平台已完成，本页仅供阅览。' : readOnly ? control.error || '当前题目只可阅览。'
@@ -141,7 +150,9 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         updateControl(row, result.control);
       } catch (error) {
         if (!valid()) return;
-        updateRow(row.id, { readOnly: true, currentAnswer: undefined, message: error instanceof Error ? error.message : '无法读取页面答案，请刷新阅览。' });
+        if (scanFailure(error) === 'disconnected') emit({ connection: 'disconnected' });
+        if (state.reviewSummary || state.reviewAvailable) clearReview();
+        updateRow(row.id, { readOnly: true, readable: false, review: undefined, currentAnswer: undefined, message: error instanceof Error ? error.message : '无法读取页面答案，请刷新阅览。' });
       }
     }
   }
@@ -165,7 +176,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       if (valid()) emit({ ...(state.phase === 'error' ? { phase: 'idle' as const } : {}),
         message: rows.length ? `已读取当前加载的 ${rows.length} 题，可先阅览再开始答题。` : '未识别到已加载题目，请进入测验或作业后刷新阅览。' });
     } catch (error) {
-      if (valid()) emit({ phase: 'error', previewStale: Boolean(state.rows.length), rows: state.rows.map(row => ({ ...row, readOnly: true })),
+      if (valid()) emit({ phase: 'error', connection: scanFailure(error), previewStale: Boolean(state.rows.length), rows: state.rows.map(row => ({ ...row, readOnly: true })),
         message: error instanceof Error ? error.message : '题目阅览失败，请重新识别当前页。' });
     } finally { if (valid()) emit({ previewing: false }); }
   }
@@ -205,9 +216,19 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       return;
     }
   }
+  async function scanForTask(current: Run): Promise<AnswerFrameSnapshot[]> {
+    try { return await deps.runtime.scan(current.abort.signal); }
+    catch (error) {
+      if (run === current && !current.abort.signal.aborted) emit({ connection: scanFailure(error) });
+      throw error;
+    }
+  }
   const page = async (current: Run, target: QuestionTarget, command: AnswerPageCommand) => {
     check(current);
-    const result = await deps.runtime.page(target, command, current.abort.signal);
+    const result = await deps.runtime.page(target, command, current.abort.signal).catch(error => {
+      if (run === current && !current.abort.signal.aborted && scanFailure(error) === 'disconnected') emit({ connection: 'disconnected' });
+      throw error;
+    });
     check(current);
     if (!result.ok) throw new Error(result.error || '题目页面操作失败。');
     return result;
@@ -323,6 +344,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       check(current);
       if (!written.ok || !written.control?.complete) throw new Error(written.error || '填写后的状态未通过核对，请检查本题。');
       current.checkedVersions?.set(row.id, written.control.version);
+      if ((state.reviewSummary || state.reviewAvailable) && !sameApplicableAnswer(before.answer, written.control.answer)) clearReview();
       updateRow(row.id, {
         phase: 'filled', currentAnswer: written.control.answer, readOnly: false,
         ...(!sameApplicableAnswer(before.answer, written.control.answer) ? { review: undefined } : {}),
@@ -342,9 +364,10 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     ++previewRevision;
     previewRequested = false;
     run = current;
+    lastRange = undefined;
     current.reviewScanning = true;
     emit({
-      running: true, reviewing: true, previewing: false, followProgress: true, completion: undefined,
+      running: true, reviewing: true, taskKind: 'review', previewing: false, followProgress: true, completion: undefined,
       phase: 'scanning', message: '步骤 1/3 · 读取页面答案（本地读取）…', reviewProgress: '步骤 1/3 · 读取页面答案…',
       reviewError: undefined, reviewAvailable: false, reviewSummary: undefined, rows: state.rows.map(row => ({ ...row, review: undefined })),
     });
@@ -357,7 +380,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       // Wait locally for a full census or a stable loaded subset; never retry an AI request.
       for (let attempt = 0; attempt < (deps.reviewScanAttempts ?? 24); attempt += 1) {
         check(current);
-        scope = (await deps.runtime.scan(current.abort.signal)).filter(frame => frame.snapshot.scene !== 'unsupported');
+        scope = (await scanForTask(current)).filter(frame => frame.snapshot.scene !== 'unsupported');
         check(current);
         const count = scope.reduce((sum, frame) => sum + frame.snapshot.questions.length, 0);
         const signature = JSON.stringify(scope.map(frame => [frame.frameId, frame.snapshot.documentKey, frame.snapshot.scopeKey, frame.snapshot.questions]));
@@ -384,11 +407,16 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       if (!sources.ai.enabled) throw new Error('AI 作答功能未启用，请在功能设置中开启。');
       if (!sources.ai.configured || !sources.ai.authorized) throw new Error('尚未配置并授权 AI 接口，请在 API 设置中检查模型与域名授权。');
 
-      emit({ phase: 'running', message: '步骤 1/3 · 读取当前已加载答案；可读且完整的答案只发送一次复检请求。', reviewProgress: `本地读取 0/${loadedRows.length}` });
+      emit({ phase: 'running', message: '步骤 1/3 · 本地核对答案并估算复检范围，多批次会先请你确认。', reviewProgress: `本地读取 0/${loadedRows.length}` });
       const baseline = new Map<string, ApplicableAnswer>();
       const baselineVersions = new Map<string, string>();
       const rows: AnswerRow[] = [];
       const skipped: Array<{ number: string; reason: string }> = [];
+      const skipReasons = new Map<string, string>();
+      function skip(row: AnswerRow, reason: string) {
+        skipped.push({ number: row.target.question.number, reason });
+        skipReasons.set(row.id, reason);
+      }
       const items: QuestionReviewRequest['items'] = [];
       for (const [index, row] of loadedRows.entries()) {
         check(current);
@@ -397,7 +425,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
           : question.textRecognition ? '题目文字尚未完整识别。'
             : question.images.length && sources.ai.supportsImages !== true ? '当前模型未启用图片输入能力。' : '';
         emit({ reviewProgress: `步骤 1/3 · 本地读取 ${index + 1}/${loadedRows.length}` });
-        if (reason) { skipped.push({ number: question.number, reason }); continue; }
+        if (reason) { skip(row, reason); continue; }
         let control: AnswerControlSnapshot | undefined;
         let images: string[] = [];
         try {
@@ -412,34 +440,82 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
           }
         } catch (error) {
           check(current);
+          if (!control) updateRow(row.id, { readable: false, readOnly: true, currentAnswer: undefined });
           reason = error instanceof Error ? error.message : '无法可靠读取本题答案。';
         }
-        if (reason || !control) { skipped.push({ number: question.number, reason: reason || '无法读取当前答案。' }); continue; }
+        if (reason || !control) { skip(row, reason || '无法读取当前答案。'); continue; }
         baseline.set(row.id, structuredClone(control.answer));
         baselineVersions.set(row.id, control.version);
         rows.push(row);
         items.push({
-          questionId: `q-${rows.length}`,
+          questionId: `q-${index + 1}`,
           question: createReviewQuestion(question),
           currentAnswer: structuredClone(control.answer),
           images,
         });
       }
-      emit({ reviewSummary: { loaded: loadedRows.length, reviewed: 0, completePaper: scope.length === 1 && scope[0].snapshot.allLoaded, skipped } });
+      const summary = { loaded: loadedRows.length, reviewed: 0, completePaper: scope.length === 1 && scope[0].snapshot.allLoaded, skipped };
+      emit({ reviewSummary: summary, rows: state.rows.map(row => skipReasons.has(row.id)
+        ? { ...row, review: { status: 'skipped', reason: skipReasons.get(row.id)! } } : row) });
       if (!rows.length) throw new Error(`当前 ${loadedRows.length} 题均未能复检，未请求 AI。${skipped.slice(0, 3).map(item => `第 ${item.number} 题：${item.reason}`).join(' ')}请处理后再点 AI 复检。`);
       current.reviewScanning = false;
-
-      const request: QuestionReviewRequest = { batchId: crypto.randomUUID(), items };
-      const cacheKey = await digest([rows.map(row => [row.id, row.target.question.fingerprint]), items]);
+      const plan = await prepareReviewBatches(items, rows, reviewCache, Boolean(current.forceReview));
       check(current);
-      const cached = current.forceReview ? undefined : reviewCache.get(cacheKey);
-      emit({ reviewProgress: cached ? '答案未变，正在复用本页复检结果…' : `步骤 2/3 · 一次性请求 ${rows.length} 题的 AI 复检…`, message: cached ? '正在读取已完成的复检，无新增 AI 请求。' : 'AI 复检请求中；可随时停止。' });
-      const result = cached ?? await review(request, current.abort.signal, text => {
-        if (run === current && !current.abort.signal.aborted) emit({ reviewProgress: `步骤 2/3 · 接收 AI 结果（同一请求，${text.length} 字符）…` });
-      }, text => {
-        if (run === current && !current.abort.signal.aborted) emit({ reviewProgress: text });
-      });
-      check(current);
+      const batches = plan.parts.length;
+      const requests = plan.requests;
+      if (batches > 1 && requests) {
+        await new Promise<void>((resolve, reject) => {
+          const signal = current.abort.signal;
+          const abort = () => { current.approveBatches = undefined; reject(cancelled()); };
+          signal.addEventListener('abort', abort, { once: true });
+          current.approveBatches = () => {
+            current.approveBatches = undefined;
+            signal.removeEventListener('abort', abort);
+            resolve();
+          };
+          emit({ reviewConfirmation: { batches, requests },
+            reviewProgress: `共 ${rows.length} 题，分 ${batches} 批。可复用 ${batches - requests} 批，需新请求 ${requests} 次，按模型用量计费。`,
+            message: '等待确认分批复检，尚未发送新请求。' });
+        });
+        check(current);
+      }
+      plan.begin();
+      emit({ reviewConfirmation: undefined, message: requests ? '复检只读取答案，可随时停止。' : '复用已完成的复检，无新增请求。' });
+      const findings = new Map<string, NonNullable<AnswerRow['review']>>();
+      for (const [index, part] of plan.parts.entries()) {
+        check(current);
+        const prefix = `步骤 2/3 · 第 ${index + 1}/${batches} 批`;
+        const report = (text: string) => {
+          if (run === current && !current.abort.signal.aborted) emit({ reviewProgress: `${prefix} · ${text}` });
+        };
+        let saved = part.saved;
+        if (!saved) {
+          if (batches > 1) {
+            report('核对本批页面答案…');
+            for (const row of part.targets) {
+              const control = await read(current, row.target);
+              if (!(control.readable ?? control.ready) || !control.complete || control.version !== baselineVersions.get(row.id)
+                || !sameApplicableAnswer(control.answer, baseline.get(row.id))) {
+                throw new Error('复检期间页面答案已变化，已停止发送后续批次，请重新复检。');
+              }
+            }
+          }
+          check(current);
+          report(`正在复检 ${part.targets.length} 题…`);
+          const result = await review(part.request, current.abort.signal, text => report(`已接收 ${text.length} 字符…`), report);
+          check(current);
+          saved = plan.record(part, result);
+        } else report('复用已完成的结果');
+        const byId = new Map(saved.result.items.map(item => [item.questionId, item]));
+        for (const [position, row] of part.targets.entries()) {
+          const outcome = byId.get(part.request.items[position].questionId)!;
+          findings.set(row.id, {
+            status: outcome.status, reviewedAt: saved.reviewedAt,
+            reason: outcome.status === 'pass' ? 'AI 独立答案与页面答案一致。' : outcome.reason!,
+            suggestedAnswer: outcome.suggestedAnswer,
+          });
+        }
+      }
 
       // A model call can take minutes. Re-read every answer before publishing any finding.
       for (const [index, row] of rows.entries()) {
@@ -452,42 +528,33 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         }
       }
       check(current);
-      reviewCache.delete(cacheKey); reviewCache.set(cacheKey, structuredClone(result));
-      if (reviewCache.size > 3) reviewCache.delete(reviewCache.keys().next().value!);
-      const outcomes = new Map(result.items.map(item => [item.questionId, item]));
-      const rowIds = new Map(rows.map((row, index) => [row.id, `q-${index + 1}`]));
-      const suspect = result.items.filter(item => item.status === 'suspect').length;
-      const uncertain = result.items.filter(item => item.status === 'uncertain').length;
+      const outcomes = [...findings.values()];
+      const suspect = outcomes.filter(item => item.status === 'suspect').length;
+      const uncertain = outcomes.filter(item => item.status === 'uncertain').length;
       emit({
-        rows: state.rows.map(row => {
-          const outcome = outcomes.get(rowIds.get(row.id) ?? '');
-          if (!outcome || outcome.status === 'pass') return { ...row, review: undefined };
-          if (outcome.status === 'suspect') return {
-            ...row,
-            review: { status: 'suspect', suggestedAnswer: outcome.suggestedAnswer, reason: outcome.reason! },
-          };
-          return { ...row, review: { status: 'uncertain', reason: outcome.reason! } };
-        }),
-        phase: 'complete', message: `AI 复检完成：${suspect} 道答案不一致，${uncertain} 道需人工确认。页面答案未被修改。`,
-        reviewProgress: `已复检 ${rows.length} 题 · 未复检 ${skipped.length} 题 · ${cached ? '复用结果，无新增请求' : '本次 AI 请求 1 次'}${scope.length !== 1 || !scope[0].snapshot.allLoaded ? ' · 范围仅当前已加载题目' : ''}`,
-        reviewSummary: { loaded: loadedRows.length, reviewed: rows.length, completePaper: scope.length === 1 && scope[0].snapshot.allLoaded, skipped },
+        rows: state.rows.map(row => ({ ...row, review: findings.get(row.id) ?? row.review })),
+        phase: 'complete', message: `AI 复检完成，${suspect} 道答案不一致，${uncertain} 道需人工确认。页面答案未被修改。`,
+        reviewProgress: `已复检 ${rows.length} 题 · 未复检 ${skipped.length} 题 · ${requests ? `本次 AI 请求 ${requests} 次` : '复用结果，无新增请求'}${summary.completePaper ? '' : ' · 范围仅当前已加载题目'}`,
+        reviewSummary: { ...summary, reviewed: rows.length, checkedAt: new Date().toISOString(), batches, requests },
         reviewAvailable: true, reviewError: undefined,
       });
     } catch (error) {
-      const message = current.invalidated ? '题目页面已更换，请重新读取题目。' : error instanceof Error ? error.message : '整卷复检失败，请检查页面。';
+      const message = current.invalidated ? '题目页面已更换，请重新读取题目。'
+        : current.abort.signal.aborted ? '复检已停止，页面答案未被修改。继续时会重新核对并复用有效结果。'
+          : error instanceof Error ? error.message : '整卷复检失败，请检查页面。';
       emit({
         phase: current.abort.signal.aborted ? 'paused' : 'error',
         message,
         reviewProgress: undefined,
         reviewError: current.abort.signal.aborted ? undefined : message,
-        rows: state.rows.map(row => ({ ...row, review: undefined })),
+        rows: state.rows.map(row => row.review?.status === 'skipped' ? row : { ...row, review: undefined }),
       });
     } finally {
       if (run === current) {
         run = undefined;
         current.abort.abort();
         deps.runtime.cancel();
-        emit({ running: false, reviewing: false });
+        emit({ running: false, reviewing: false, reviewConfirmation: undefined });
       }
     }
   }
@@ -501,7 +568,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     run = current;
     current.checkedVersions = new Map();
     emit({
-      running: true, reviewing: false, previewing: false, followProgress: true, completion: undefined,
+      running: true, reviewing: false, taskKind: current.mode ?? 'fill', previewing: false, followProgress: true, completion: undefined,
       ...(current.mode ? { mode: current.mode } : {}),
       phase: 'scanning', message: '正在读取当前页面各题目框架…', reviewProgress: undefined, reviewError: undefined,
     });
@@ -510,7 +577,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       // Let earlier transport reads (including their timeout cleanup) settle before any answer work.
       await previewTask;
       check(current);
-      const frames = await deps.runtime.scan(current.abort.signal);
+      const frames = await scanForTask(current);
       check(current);
       const scope = frames.filter(frame => frame.snapshot.scene !== 'unsupported'
         && (!current.chapter || (frame.frameId === current.chapter.frameId && frame.documentId === current.chapter.documentId && frame.snapshot.scene === 'chapter-test')));
@@ -553,7 +620,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       for (const row of rows) {
         if ((current.ids && !current.ids.includes(row.id)) || (current.onlyId && row.id !== current.onlyId) || (current.imported && !current.imported.has(row.id))) {
           const old = previous.get(row.id);
-          if (old?.target.question.fingerprint === row.target.question.fingerprint) updateRow(row.id, old);
+          if (old?.target.question.fingerprint === row.target.question.fingerprint) updateRow(row.id, { ...old, review: state.reviewSummary ? old.review : undefined });
           continue;
         }
         check(current); activeId = row.id;
@@ -642,7 +709,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     if (run) { run.invalidated = true; stop(); }
     emit({
       rows: state.rows.map(row => ({ ...row, readOnly: true, review: undefined })),
-      previewing: false, previewStale: true, reviewing: false, reviewProgress: undefined, reviewError: undefined,
+      previewing: false, previewStale: true, connection: 'changed', reviewing: false, reviewProgress: undefined, reviewError: undefined,
       message: '题目页面已更换，请重新读取题目。',
       history: undefined,
     });
@@ -690,7 +757,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
             message: item.reusable ? '已恢复本机参考结果；页面未填写。' : '来源配置或题库已变化，历史仅供查看；请重新搜题。' });
         }
         lastRange = undefined;
-        emit({ mode: 'search', range: 'all', phase: 'paused', history: { available: 0, busy: false, message: `已恢复 ${updates.length} 题；继续搜索会复用仍有效的结果。` },
+        emit({ mode: 'search', taskKind: 'search', range: 'all', phase: 'paused', history: { available: 0, busy: false, message: `已恢复 ${updates.length} 题；继续搜索会复用仍有效的结果。` },
           selectedId: state.rows.find(row => !results.has(row.id))?.id ?? state.rows[0]?.id,
           message: '历史结果已恢复。确认处理范围后继续搜索，或切换模式显式填写。' });
       })().catch(() => { if (valid()) emit({ history: { available: state.history?.available ?? 0, busy: false, message: '恢复失败，请重新识别后再试。' } }); });
@@ -710,6 +777,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       if (!state.previewStale && row?.resultApplicable && !row.readOnly) launch({ mode: 'fill', onlyId: id, useResult: true, replace });
     },
     preview,
+    confirmReviewBatches() { run?.approveBatches?.(); },
     reviewAnswers(force = false) {
       if (!deps.review || disposed || run || state.sourceSaving) return;
       launch({ kind: 'review', forceReview: force });

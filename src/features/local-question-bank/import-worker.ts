@@ -1,14 +1,22 @@
 import mammoth from 'mammoth';
+import { extractDocxStructure } from './docx-structure';
 import { getDocument, GlobalWorkerOptions, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { decodeBankText, docxParagraphText, inspectBankDocx, reconstructPdfPage, type PdfTextItem } from './file-extract';
 
 GlobalWorkerOptions.workerSrc = new URL('../vendor/pdf.worker.mjs', import.meta.url).href;
-const worker = globalThis as unknown as { onmessage: (event: MessageEvent) => void; postMessage(value: unknown): void };
+const worker = globalThis as unknown as { onmessage: (event: MessageEvent) => void; postMessage(value: unknown, transfer?: Transferable[]): void };
 worker.onmessage = event => {
   const { buffer, extension, encoding } = event.data as { buffer: ArrayBuffer; extension: string; encoding: 'utf-8' | 'gb18030' };
   void (async () => {
     try {
       const bytes = new Uint8Array(buffer);
+      if (extension === 'docx-structure') {
+        worker.postMessage({ type: 'progress', message: '正在解析 DOCX 正文、表格、编号和图片…' });
+        const result = extractDocxStructure(bytes);
+        const images = [...new Set(result.images.map(image => image.bytes.buffer as ArrayBuffer))];
+        worker.postMessage({ type: 'result', ...result }, images);
+        return;
+      }
       if (extension === 'txt' || extension === 'json') { worker.postMessage({ type: 'result', ...decodeBankText(bytes, encoding) }); return; }
       if (extension === 'docx') {
         inspectBankDocx(bytes);

@@ -5,13 +5,14 @@ import { API_SETTINGS_KEY, emptyApiConfig, normalizeApiConfig, normalizeApiEndpo
 import { mountApiSettings } from '../src/features/api-settings/ui';
 import { BACKUP_FORMAT, validateConfigBackup } from '../src/features/config-backup/format';
 import { requestChatCompletion } from '../src/features/api-settings/metered-client';
+import { generateQuestionReview, type QuestionReviewRequest } from '../src/features/question-answer/review';
 import { ACTIVITY_SETTINGS, USAGE_KEY, defaultActivitySettings, emptyLedger, readUsage, type ActivityStatus, type TokenUsage } from '../src/features/activity/types';
 import { mountActivitySettings, usageSummary } from '../src/features/activity/ui';
 
 const host = 'https://gateway.example';
 const config = { ...emptyApiConfig(), endpoint: host + '/v1/chat/completions', apiKey: 'test-key', model: 'test-model' };
 
-test('endpoint completion only expands roots, version segments and unfinished chat paths', () => {
+test('smoke endpoint completion only expands roots, version segments and unfinished chat paths', () => {
   for (const path of ['', '/v1', '/api/paas/v4', '/openai/V2.1']) {
     assert.equal(normalizeApiEndpoint(host + path + '/，'), host + path + '/chat/completions');
   }
@@ -80,6 +81,41 @@ function storageMock(t: TestContext, data: Record<string, unknown> = {}) {
   });
   return data;
 }
+
+test('smoke 发送前取消撤销预留，长复检可计费，发送后中断保留未知用量', async t => {
+  const data = storageMock(t);
+  const { apiIdentity, readLedger } = await import('../src/features/activity/usage-background');
+  const pricing = { identity: await apiIdentity(config), input: 1, output: 1, cached: 0 };
+  const before = new AbortController();
+  const after = new AbortController();
+  Object.defineProperty(data, ACTIVITY_SETTINGS, { get() {
+    before.abort();
+    return { ...defaultActivitySettings(), budget: 1, pricing };
+  } });
+  const request: QuestionReviewRequest = { batchId: 'long', items: Array.from({ length: 100 }, (_, i) => ({
+    questionId: `q-${i + 1}`, question: { kind: 'completion', stem: '简答题', options: [], fields: [{ id: 'a' }], children: [], imageLabels: [] },
+    currentAnswer: { texts: ['甲'.repeat(300)] }, images: [],
+  })) };
+  const content = JSON.stringify({ version: 1, mode: 'review', batchId: request.batchId,
+    items: request.items.map(item => ({ questionId: item.questionId, status: 'pass', suggestedAnswer: item.currentAnswer })) });
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++calls === 1) return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1000, completion_tokens: 12000 } });
+    after.abort();
+    throw new DOMException('cancelled', 'AbortError');
+  });
+  await assert.rejects(requestChatCompletion(config, [], before.signal), { code: 'cancelled' });
+  const unspent = await readLedger();
+  assert.deepEqual([calls, unspent.requests, unspent.unknown, unspent.pending.length], [0, 0, 0, 0]);
+  const result = await generateQuestionReview({ ...config, stream: false }, request, new AbortController().signal);
+  assert.equal(result.items.length, 100);
+  assert.ok(result.items.every(item => item.status === 'pass'));
+  assert.equal((await readLedger()).cost, 0.013);
+  await assert.rejects(requestChatCompletion(config, [], after.signal), { code: 'cancelled' });
+  const sent = await readLedger();
+  assert.deepEqual([calls, sent.requests, sent.unknown, sent.pending.length], [2, 2, 1, 0]);
+});
 
 for (const status of [200, 400, 422]) test('third-party SSE meters one request with initial HTTP ' + status, async t => {
   storageMock(t);

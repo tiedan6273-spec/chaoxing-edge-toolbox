@@ -75,7 +75,7 @@ test('review compares independent answers locally even when model status is wron
   const parse = (item: object) => parseQuestionReview(request, JSON.stringify({ version: 1, mode: 'review', batchId: 'batch', items: [{ questionId: 'q-1', ...item }] }));
   assert.equal(parse({ status: 'pass', suggestedAnswer: { choices: ['a'] } }).items[0].status, 'suspect');
   assert.equal(parse({ status: 'suspect', suggestedAnswer: { choices: ['b'] }, reason: 'same' }).items[0].status, 'pass');
-  assert.equal(parse({ status: 'pass' }).items[0].status, 'pass'); // legacy model response remains readable
+  assert.equal(parse({ status: 'pass' }).items[0].status, 'uncertain'); // no independent answer to compare
   assert.throws(() => parse({ status: 'pass', suggestedAnswer: { choices: ['unknown'] } }), /不完整/);
   assert.equal(sameApplicableAnswer({ choices: ['a', 'b'] }, { choices: ['b', 'a'] }), true);
   assert.equal(sameApplicableAnswer({ texts: ['one', 'two'] }, { texts: ['two', 'one'] }), false);

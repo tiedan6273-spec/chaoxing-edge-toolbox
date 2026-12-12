@@ -24,15 +24,19 @@ export function describeToolboxTask(view: ToolboxView, controllers: TaskControll
       message: flow.message, tone: 'running', action: { label: '暂停', icon: 'pause', run: () => controller.stop() } };
     const done = state.rows.filter(row => state.mode === 'search' ? row.phase === 'searched' : row.phase === 'filled' || row.phase === 'existing').length;
     const running = state.running || Boolean(state.reviewing);
+    const review = state.taskKind === 'review' || state.reviewing;
     const tone = running ? 'running' : state.previewStale ? 'attention' : state.phase === 'paused' ? 'paused'
       : state.phase === 'error' || state.previewStale ? 'attention' : state.phase === 'complete' ? 'complete' : 'idle';
     return {
-      label: state.reviewing ? '复检中' : running ? state.mode === 'search' ? '搜题中' : '处理中' : tone === 'paused' ? '已暂停'
+      label: state.reviewConfirmation ? '待确认批次' : state.reviewing ? '复检中' : running ? state.mode === 'search' ? '搜题中' : '处理中' : tone === 'paused' ? '已暂停'
         : tone === 'attention' ? '需处理' : tone === 'complete' ? '本轮结束' : '题目辅助',
-      detail: state.rows.length ? `${done} / ${state.rows.length} 题` : '展开识别当前页',
+      detail: state.reviewConfirmation ? '展开确认后再请求' : review && state.reviewSummary ? `已复检 ${state.reviewSummary.reviewed} / ${state.rows.length} 题`
+        : review ? '只读复检' : state.rows.length ? `${done} / ${state.rows.length} 题` : '展开识别当前页',
       message: `${state.message} 暂停只影响插件处理，平台计时不变。`, tone,
       action: running ? { label: '暂停', icon: 'pause', run: () => controller.stop() }
-        : tone === 'paused' && state.rows.length && !state.previewStale ? { label: '继续', icon: 'play', run: () => controller.start() } : undefined,
+        : tone !== 'paused' || state.previewStale ? undefined
+          : review ? { label: '继续复检', icon: 'play', run: () => controller.reviewAnswers?.() }
+            : state.rows.length ? { label: '继续', icon: 'play', run: () => controller.start() } : undefined,
     };
   }
   if (view === 'chapter-study' && controllers.study) {

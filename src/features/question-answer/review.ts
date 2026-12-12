@@ -96,7 +96,7 @@ export function sameApplicableAnswer(left?: ApplicableAnswer, right?: Applicable
 
 /** Compare complete answers, never treat an empty page or partial stream as a discrepancy. */
 export function answerDifference(row: AnswerRow): AnswerRow['review'] {
-  if (row.review) return row.review;
+  if (row.review?.status === 'suspect' || row.review?.status === 'uncertain') return row.review;
   if (!['ai', 'bank-ai', 'import'].includes(row.source ?? '') || !row.resultAnswer) return;
   const question = row.target.question;
   const current = normalizeAnswer(question, row.currentAnswer);
@@ -262,9 +262,13 @@ export function parseQuestionReview(request: QuestionReviewRequest, text: string
     seen.add(candidate.questionId);
     if (candidate.status === 'pass') {
       if (!exactKeys(candidate, ['questionId', 'status']) && !exactKeys(candidate, ['questionId', 'status', 'suggestedAnswer'])) throw new QuestionReviewError('AI 的 pass 结果包含额外字段，整卷结果已拒绝。');
-      const suggestion = candidate.suggestedAnswer === undefined ? undefined : normalizeAnswer(snapshotForNormalization(requestItem), candidate.suggestedAnswer);
-      if (candidate.suggestedAnswer !== undefined && (!suggestion || !isCompleteApplicableAnswer(snapshotForNormalization(requestItem), suggestion))) throw new QuestionReviewError('AI 的独立答案不完整，整卷结果已拒绝。');
-      items.push(suggestion && !sameApplicableAnswer(suggestion, requestItem.currentAnswer)
+      if (candidate.suggestedAnswer === undefined) {
+        items.push({ questionId: candidate.questionId, status: 'uncertain', reason: 'AI 未提供独立答案，无法比对，请人工核对。' });
+        continue;
+      }
+      const suggestion = normalizeAnswer(snapshotForNormalization(requestItem), candidate.suggestedAnswer);
+      if (!suggestion || !isCompleteApplicableAnswer(snapshotForNormalization(requestItem), suggestion)) throw new QuestionReviewError('AI 的独立答案不完整，整卷结果已拒绝。');
+      items.push(!sameApplicableAnswer(suggestion, requestItem.currentAnswer)
         ? { questionId: candidate.questionId, status: 'suspect', suggestedAnswer: suggestion, reason: 'AI 独立答案与当前页面答案不一致，请核对。' }
         : { questionId: candidate.questionId, status: 'pass' });
       continue;
@@ -307,12 +311,19 @@ export async function generateQuestionReview(
     }
     return value;
   };
+  let lastProgress = 0;
   const text = redact(await requestChatCompletion(
     config,
     messages,
     signal,
-    value => onProgress(redact(value)),
-    { totalTimeoutMs: 180_000 },
+    value => {
+      // The streaming client supplies the accumulated text on every token.
+      const now = Date.now();
+      if (now - lastProgress < 250) return;
+      lastProgress = now;
+      onProgress(redact(value));
+    },
+    { totalTimeoutMs: 180_000, review: true },
   ));
   if (signal.aborted) throw new QuestionReviewError('整卷复检已取消。');
   return parseQuestionReview(request, text);

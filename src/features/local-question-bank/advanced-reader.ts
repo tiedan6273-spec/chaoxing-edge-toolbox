@@ -1,5 +1,5 @@
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
-import { extractDocxStructure } from './docx-structure';
+import { readDocxInWorker } from './file-client';
 import { reconstructPdfLayout } from './pdf-layout';
 import type { PdfTextItem } from './file-extract';
 import { cropPercent, selectedPages, type DocumentExtraction, type ImportOptions, type SourcePreview } from './document-types';
@@ -43,7 +43,7 @@ export async function readAdvancedDocument(file:File,options:ImportOptions,signa
       try{const text=await ocr(canvas,'图片');previews.push({label:'图片来源',text,image:thumb(canvas)});return{text,locations:text.split('\n').map((_,i)=>`OCR 第 ${i+1} 行`),warnings,previews};}finally{canvas.width=canvas.height=0;}
     }
     if(extension==='docx'){
-      const result=extractDocxStructure(new Uint8Array(await file.arrayBuffer()));check();
+      const result=await readDocxInWorker(file,signal,progress);check();
       if(result.images.length&&options.mode==='ocr')for(const image of result.images){
         const source=await imageCanvas(new Blob([new Uint8Array(image.bytes).buffer],{type:image.mime}));const canvas=cropCanvas(source);source.width=source.height=0;
         try{const text=await ocr(canvas,image.marker);result.text=result.text.split(image.marker).join(text);previews.push({label:image.marker,text,image:thumb(canvas)});}finally{canvas.width=canvas.height=0;}

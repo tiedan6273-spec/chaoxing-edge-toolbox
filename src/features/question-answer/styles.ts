@@ -17,6 +17,7 @@ export const questionAnswerStyles = `
 .answer-configuration > summary { padding: 6px 9px; cursor: pointer; border-radius: inherit; }
 .answer-configuration > summary:hover { background: var(--surface-page); }
 .answer-configuration-content { display: grid; gap: 7px; padding: 8px; border-top: 1px solid var(--border-inner); }
+.answer-diagnostic-text { white-space: pre-wrap; user-select: text; line-height: 1.65; overflow-wrap: anywhere; }
 .question-answer-view .phase-badge[data-phase="running"], .question-answer-view .phase-badge[data-phase="querying"], .question-answer-view .phase-badge[data-phase="filled"] { color: var(--primary-hover); background: var(--tint-bg); border-color: var(--tint-border); }
 .question-answer-view .phase-badge[data-phase="error"] { color: var(--error-text); background: var(--error-bg); border-color: var(--error-border); }
 .question-answer-view .phase-badge[data-phase="existing"], .question-answer-view .phase-badge[data-phase="needs-review"] { color: var(--warning-text); background: var(--warning-bg); border-color: var(--warning-border); }

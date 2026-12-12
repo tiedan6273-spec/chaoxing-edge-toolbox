@@ -9,5 +9,5 @@
 上述原项目名称、原作者署名及原仓库地址。
 
 随包分发的第三方组件适用各自的许可证。fflate 的许可见
-third-party/fflate-LICENSE。PDF.js、Mammoth、MiniSearch、OCR 引擎、
+third-party/fflate-LICENSE。PDF.js、Mammoth、@xmldom/xmldom、MiniSearch、OCR 引擎、
 语言数据及相关资源的许可和归属说明随组件保存在 vendor/ 目录中。

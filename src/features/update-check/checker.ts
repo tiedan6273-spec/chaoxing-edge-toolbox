@@ -36,6 +36,7 @@ export function normalizeBuildInfo(value: unknown, installedVersion: string): Bu
   }
   const build: BuildInfo = { version: installedVersion, source: value.source };
   if (typeof value.commit === 'string' && /^[a-f\d]{40}$/i.test(value.commit)) build.commit = value.commit;
+  if (build.source === 'local' && value.dirty === true) build.dirty = true;
   return build;
 }
 

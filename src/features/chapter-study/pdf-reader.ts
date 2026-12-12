@@ -48,14 +48,42 @@ function scrollContainer(doc: Document, marker: Element): Element | null {
   return root.scrollHeight > root.clientHeight && root.clientHeight ? root : shortContainer ?? (root.clientHeight ? root : null);
 }
 
-export function scrollPdfDocumentToBottom(doc: Document, signal: AbortSignal): Promise<void> {
+const MAX_READING_MS = 10 * 60_000;
+type ScrollProgress = (percent: number, total?: number) => void;
+
+function declaredPages(doc: Document): number | undefined {
+  const counter = doc.querySelector('#numPages, #pageCount, .page-count');
+  const values = [doc.querySelector('[data-total-pages]')?.getAttribute('data-total-pages'),
+    doc.querySelector('[data-page-count]')?.getAttribute('data-page-count'),
+    doc.querySelector('#pageNumber[max]')?.getAttribute('max'), counter?.textContent?.match(/(\d+)\D*$/)?.[1]];
+  return values.map(Number).find(value => Number.isSafeInteger(value) && value > 0 && value <= 100_000);
+}
+
+function lastPageReady(markers: HTMLElement[], total: number | undefined): boolean {
+  const pages = markers.filter(node => node.classList.contains('page') && (node.clientHeight || node.hasAttribute('data-page-number')));
+  const sequence = pages.length ? pages : markers;
+  const last = sequence.at(-1);
+  if (!last || !isRenderedContent(last) || last.closest('[aria-busy="true"]')) return false;
+  const number = Number(last.getAttribute('data-page-number') || last.getAttribute('aria-posinset'));
+  if (total && (number > 0 ? number : sequence.length) < total) return false;
+  if (last.hasAttribute('data-loaded') && last.getAttribute('data-loaded') === 'false') return false;
+  const content = last.querySelectorAll<HTMLElement>('canvas, img');
+  if (content.length) return Array.from(content).some(isRenderedContent);
+  // PDF.js creates sized placeholders before the final page has actually rendered.
+  return !last.matches('.pdfViewer .page[data-page-number]:not([data-loaded="true"])') && !last.querySelector('.loadingIcon');
+}
+
+export function scrollPdfDocumentToBottom(doc: Document, signal: AbortSignal, progress?: ScrollProgress): Promise<void> {
   signal.throwIfAborted();
   const win = doc.defaultView!;
   const initialUrl = doc.URL;
   return new Promise((resolve, reject) => {
     let previousContainer: Element | null = null;
-    let previousHeight = -1;
-    let stable = 0;
+    let previousSignature = '';
+    let lastMovement = Date.now();
+    let stableSince = 0;
+    let lastReport = -1;
+    let lastReportedAt = 0;
     const finish = (error?: Error) => {
       win.clearInterval(interval);
       win.clearTimeout(timeout);
@@ -66,30 +94,50 @@ export function scrollPdfDocumentToBottom(doc: Document, signal: AbortSignal): P
     const abort = () => finish(new DOMException('PDF 阅读已取消。', 'AbortError'));
     function step(): void {
       if (doc.URL !== initialUrl) { abort(); return; }
-      const marker = Array.from(doc.querySelectorAll<HTMLElement>(contentSelector)).find(isRenderedContent);
-      const container = marker && scrollContainer(doc, marker);
-      if (!container || !container.scrollHeight) {
-        stable = 0;
+      const now = Date.now();
+      if (now - lastMovement >= 30_000) {
+        finish(new Error('课件连续 30 秒没有加载或滚动进展，请检查末页是否显示后继续。'));
         return;
       }
+      const markers = Array.from(doc.querySelectorAll<HTMLElement>(contentSelector));
+      const marker = markers.find(isRenderedContent);
+      const container = marker && scrollContainer(doc, marker);
+      if (!container || !container.scrollHeight) { stableSince = 0; return; }
       const height = container.scrollHeight;
       const bottom = Math.max(0, height - container.clientHeight);
       const atBottom = container.scrollTop >= bottom - 1;
-      if (!atBottom) container.scrollTop = Math.min(bottom, container.scrollTop + Math.max(1, Math.floor(container.clientHeight * 0.8)));
-      stable = atBottom && container === previousContainer && height === previousHeight ? stable + 1 : 0;
-      previousHeight = height;
+      const total = declaredPages(doc);
+      const signature = [height, container.scrollTop, markers.length, total].join('/');
+      if (container !== previousContainer || signature !== previousSignature) {
+        lastMovement = now;
+        stableSince = 0;
+      }
+      previousSignature = signature;
       previousContainer = container;
-      if (stable === 4) finish();
+      const percent = atBottom ? 100 : Math.max(0, Math.floor(100 * container.scrollTop / bottom));
+      if (progress && percent !== lastReport && (now - lastReportedAt >= 600 || atBottom)) {
+        progress(percent, total);
+        lastReport = percent;
+        lastReportedAt = now;
+      }
+      if (!atBottom) {
+        container.scrollTop = Math.min(bottom, container.scrollTop + Math.max(1, Math.floor(container.clientHeight * 0.8)));
+        stableSince = 0;
+        return;
+      }
+      if (!lastPageReady(markers.filter(node => container.contains(node)), total)) { stableSince = 0; return; }
+      stableSince ||= now;
+      if (now - stableSince >= (total ? 1_200 : 2_500)) finish();
     }
     const interval = win.setInterval(step, 150);
-    const timeout = win.setTimeout(() => finish(new Error('PDF 内容加载或滚动超时。')), 30_000);
+    const timeout = win.setTimeout(() => finish(new Error('课件阅读已达 10 分钟，请检查页面进度后继续。')), MAX_READING_MS);
     signal.addEventListener('abort', abort, { once: true });
     win.addEventListener('pagehide', abort, { once: true });
     step();
   });
 }
 
-export async function scrollPdfReaderToBottom(frame: HTMLIFrameElement, signal: AbortSignal): Promise<void> {
+export async function scrollPdfReaderToBottom(frame: HTMLIFrameElement, signal: AbortSignal, progress?: ScrollProgress): Promise<void> {
   signal.throwIfAborted();
   const child = frame.contentWindow;
   const src = frame.src;
@@ -97,7 +145,7 @@ export async function scrollPdfReaderToBottom(frame: HTMLIFrameElement, signal: 
   const doc = frame.contentDocument;
   if (doc && doc.URL !== 'about:blank') {
     if (!isPdfReaderUrl(doc.URL)) throw new Error('PDF 阅读器已切换页面。');
-    await scrollPdfDocumentToBottom(doc, signal);
+    await scrollPdfDocumentToBottom(doc, signal, progress);
     if (!frame.isConnected || frame.src !== src || frame.contentDocument !== doc) throw new Error('PDF 阅读器已切换页面。');
     return;
   }
@@ -105,7 +153,7 @@ export async function scrollPdfReaderToBottom(frame: HTMLIFrameElement, signal: 
   const requestId = Array.from(win.crypto.getRandomValues(new Uint32Array(4))).join('-');
   await new Promise<void>((resolve, reject) => {
     let replyOrigin: string | undefined;
-    const request = () => child.postMessage({ channel, type: 'scroll-request', requestId }, '*');
+    const request = () => child.postMessage({ channel, type: 'scroll-request', requestId, reportProgress: Boolean(progress) }, '*');
     const finish = (error?: Error) => {
       win.clearInterval(retry);
       win.clearTimeout(timeout);
@@ -122,7 +170,16 @@ export async function scrollPdfReaderToBottom(frame: HTMLIFrameElement, signal: 
       const data = event.data;
       if (event.source !== child || !isPlatformUrl(event.origin, 'chaoxing') || data?.channel !== channel || data.requestId !== requestId) return;
       if (!current()) { abort(); return; }
-      if (data.type === 'scroll-ack') replyOrigin ??= event.origin;
+      if (data.type === 'scroll-ack' && !replyOrigin) {
+        replyOrigin = event.origin;
+        win.clearTimeout(timeout);
+        timeout = win.setTimeout(() => finish(new Error('PDF 阅读器长时间未返回结果，请检查末页。')), MAX_READING_MS + 5_000);
+      }
+      if (event.origin === replyOrigin && data.type === 'scroll-progress'
+          && Number.isInteger(data.percent) && data.percent >= 0 && data.percent <= 100) {
+        const total = Number.isSafeInteger(data.total) && data.total > 0 && data.total <= 100_000 ? data.total : undefined;
+        progress?.(data.percent, total);
+      }
       if (event.origin === replyOrigin && data.type === 'scroll-result' && typeof data.ok === 'boolean') {
         if (data.ok) finish();
         else {
@@ -135,7 +192,7 @@ export async function scrollPdfReaderToBottom(frame: HTMLIFrameElement, signal: 
       if (!current()) abort();
       else if (!replyOrigin) request();
     }, 300);
-    const timeout = win.setTimeout(() => finish(new Error('PDF 阅读器响应超时。')), 32_000);
+    let timeout = win.setTimeout(() => finish(new Error('PDF 阅读器响应超时。')), 32_000);
     signal.addEventListener('abort', abort, { once: true });
     win.addEventListener('message', receive);
     request();
@@ -163,7 +220,9 @@ export function installPdfReaderBridge(win: Window): void {
     active?.controller.abort();
     const controller = new AbortController();
     active = { requestId, controller };
-    void scrollPdfDocumentToBottom(win.document, controller.signal).then(
+    const progress: ScrollProgress | undefined = data.reportProgress === true
+      ? (percent, total) => reply({ type: 'scroll-progress', percent, total }) : undefined;
+    void scrollPdfDocumentToBottom(win.document, controller.signal, progress).then(
       () => reply({ type: 'scroll-result', ok: true }),
       (error: Error) => reply({ type: 'scroll-result', ok: false, error: error.message, aborted: error.name === 'AbortError' }),
     ).finally(() => { if (active?.controller === controller) active = undefined; });

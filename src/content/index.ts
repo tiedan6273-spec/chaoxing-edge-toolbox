@@ -118,7 +118,9 @@ function install(): void {
         save: progress => requestExtension('toolbox:paper-flow:save', { progress }),
         clear: () => requestExtension('toolbox:paper-flow:clear'),
       });
-      answer.flow = flow; answer.stop = () => { flow.stop(); stopAnswer(); };
+      answer.flow = flow;
+      // A running flow stops its own answer queue. Standalone review has no flow to pause.
+      answer.stop = () => { if (flow.getState().running) flow.stop(); else stopAnswer(); };
       window.addEventListener('pagehide', () => flow.stop());
     }
     if (platform.id === 'chaoxing' && studyClient && editorClient && questionAnswer) {
