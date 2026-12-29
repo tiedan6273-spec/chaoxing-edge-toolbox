@@ -1,4 +1,4 @@
-name: 构建 Edge 扩展
+name: 构建独立学习版
 
 on:
   push:
@@ -12,81 +12,41 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    outputs:
-      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+          fetch-depth: 0
           persist-credentials: false
-      - id: source
-        name: 记录构建提交
-        run: |
-          commit=$(git rev-parse HEAD)
-          echo "TOOLBOX_BUILD_COMMIT=$commit" >> "$GITHUB_ENV"
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
       - name: 安装依赖
-        run: npm ci
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: 静态检查与核心冒烟
         run: npm run check
-      - name: 构建 dist
-        run: npm run build
-      - name: 打包扩展
-        run: node scripts/package.mjs
-      - name: 核验正式版并生成说明
-        if: github.ref_type == 'tag'
+      - id: package
+        name: 构建并复核独立学习版 ZIP
+        shell: bash
         run: |
-          node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            node scripts/build.mjs --formal > "$RUNNER_TEMP/toolbox-build.json"
+          else
+            node scripts/build.mjs > "$RUNNER_TEMP/toolbox-build.json"
+          fi
+          node --input-type=module - "$RUNNER_TEMP/toolbox-build.json" <<'NODE' >> "$GITHUB_OUTPUT"
           import { readFileSync } from 'node:fs';
-          const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
-          const build = JSON.parse(readFileSync('dist/build-info.json', 'utf8'));
-          assert.equal(process.env.GITHUB_REF_NAME, 'v' + version);
-          assert.equal(build.version, version);
-          assert.equal(build.source, 'github-release');
-          assert.equal(build.commit, process.env.TOOLBOX_BUILD_COMMIT);
+          const result = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          console.log('zip=' + result.asset);
+          console.log('verification=' + result.verification);
           NODE
-          node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --out release/RELEASE_NOTES.md
-      - name: 上传构建产物
+      - name: 上传已核验产物
         uses: actions/upload-artifact@v4
         with:
-          name: chaoxing-edge-toolbox-${{ github.sha }}
-          path: release/
+          name: chaoxing-edge-toolbox-standalone-${{ github.sha }}
+          path: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.verification }}
           if-no-files-found: error
           retention-days: 30
-
-  publish:
-    if: github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency: publish-${{ github.ref }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ github.ref_name }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: chaoxing-edge-toolbox-${{ github.sha }}
-          path: release
-      - name: 核对标签提交并发布正式版
-        env:
-          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$BUILT_COMMIT"
-          tag="$GITHUB_REF_NAME"
-          zip="release/chaoxing-edge-toolbox-${tag#v}.zip"
-          test -s "$zip"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$tag" "$zip" --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$tag" --draft=false --prerelease=false --notes-file release/RELEASE_NOTES.md --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$tag" "$zip" --verify-tag --title "$tag" --notes-file release/RELEASE_NOTES.md --repo "$GITHUB_REPOSITORY"
-          fi
+# 正式 Release 仅以核验过的 ZIP 和对应标签单独发布；此工作流不写入或覆盖 Release。

@@ -42,7 +42,7 @@ export function mountConfigBackup(root: HTMLElement, restored: () => void): () =
     downloadTimer = undefined; downloadUrl = undefined;
   }
   exportButton.addEventListener('click', () => {
-    if (busy || disposed) return;
+    if (busy || disposed || !window.confirm('导出文件包含明文 API Key 或题库 Token。请仅保存在私人设备上，不要发给他人。要继续导出吗？')) return;
     busy = true; render();
     void (async () => {
       try {
@@ -75,7 +75,9 @@ export function mountConfigBackup(root: HTMLElement, restored: () => void): () =
         if (disposed || current !== revision) return;
         pending = parsed;
         summary.textContent = `将恢复：${[...(parsed.api ? ['API 地址、模型及密钥'] : []), ...(parsed.apiProfiles ? [`${parsed.apiProfiles.profiles.length} 个模型、优先级及密钥`] : []), ...(parsed.questionBank ? ['言溪题库 Token'] : [])].join('；')}。`;
-        tell('备份已校验，请确认恢复项目后点击恢复。');
+        const hosts = [...new Set(backupOrigins(parsed).map(origin => new URL(origin).host))];
+        summary.textContent += hosts.length ? ' 将申请访问：' + hosts.join('、') + '。' : ' 无需新增服务商域名。';
+        tell('备份已校验，请核对域名及恢复项目后点击恢复。');
       } catch { if (current === revision) tell('备份文件无效、版本不支持或过大，已有配置未修改。', true); }
       finally { if (current === revision) { busy = false; render(); } }
     })();
