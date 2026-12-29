@@ -39,8 +39,8 @@ export function mountUpdateCheck(root: HTMLElement, client: UpdateCheckClient = 
           <a class="update-release-notes" target="_blank" rel="noopener noreferrer">查看发布说明</a>
         </div>
         <details class="update-install"><summary>如何安装更新</summary><ol>
-          <li>下载并解压正式版 ZIP，覆盖原扩展目录。</li>
-          <li>打开 <code>edge://extensions</code> 重新加载扩展，并刷新学习页面。</li>
+          <li>0.4.x 首次迁移到独立学习版时，解压至新的固定目录并单独加载；不要覆盖或卸载原版。旧版可先导出个人资料备份。</li>
+          <li>独立学习版后续更新请按对应发布说明更新同一安装路径，在 <code>edge://extensions</code> 重新加载。</li>
         </ol></details>
       </div>
     </details>`;
